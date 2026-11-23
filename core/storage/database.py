@@ -866,6 +866,36 @@ class Database:
         """Number of different indicators in a load (ignoring *exclude_ids*)."""
         return len(self.get_load_iocs(load_id, exclude_ids=exclude_ids))
 
+    def get_load_emails(self, load_id: int) -> list[dict[str, Any]]:
+        """Full rows of every mail of one load."""
+        cur = self._conn.execute(
+            """
+            SELECT e.* FROM emails e
+            JOIN load_emails le ON le.email_id = e.id
+            WHERE le.load_id = ?
+            ORDER BY e.id
+            """,
+            (load_id,),
+        )
+        return [dict(r) for r in cur.fetchall()]
+
+    def get_load_ioc_email_map(self, load_id: int) -> dict[int, list[int]]:
+        """``ioc_id -> [email ids]`` for the mails of one load (which mails contain which indicator)."""
+        cur = self._conn.execute(
+            """
+            SELECT DISTINCT ei.ioc_id, ei.email_id
+            FROM email_iocs ei
+            JOIN load_emails le ON le.email_id = ei.email_id
+            WHERE le.load_id = ?
+            ORDER BY ei.ioc_id, ei.email_id
+            """,
+            (load_id,),
+        )
+        result: dict[int, list[int]] = {}
+        for ioc_id, email_id in cur.fetchall():
+            result.setdefault(int(ioc_id), []).append(int(email_id))
+        return result
+
     def get_load_emails_for_ioc(self, load_id: int, ioc_id: int) -> list[dict[str, Any]]:
         """Full rows of the mails of one load that contain an indicator (newest first)."""
         cur = self._conn.execute(

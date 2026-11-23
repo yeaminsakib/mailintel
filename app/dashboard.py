@@ -102,6 +102,9 @@ _WHITELIST_PATH: Path = _DATA_DIR / "whitelist.yaml"
 _WEIGHTS_PATH: Path = _DATA_DIR / "scoring_weights.yaml"
 
 
+#: A mail is "HIGH RISK" from this score on (same line as the HIGH / CRITICAL severities).
+MAIL_HIGH_RISK_SCORE: float = 50.0
+
 #: Rows shown in the Dashboard indicator table (the counters always cover the whole load).
 DASH_TABLE_LIMIT: int = 300
 
@@ -271,6 +274,9 @@ class DashboardWindow(QMainWindow):
         self.current_load_id: int | None = None
         self._hidden_ioc_ids: set[int] = set()            # "Delete from this load"
         self._load_score_cache: dict[int, dict[str, Any]] | None = None
+        # ioc_id -> {"max": riskiest mail score, "high": high-risk mails, "total": mails}
+        self._mail_risk_cache: dict[int, dict[str, Any]] | None = None
+        self._load_mail_scores: dict[int, float] = {}     # email_id -> mail score (current load)
 
         # Active worker references
         self._enrich_workers: list[EnrichWorker] = []
@@ -502,7 +508,7 @@ class DashboardWindow(QMainWindow):
         kpi_defs = [
             ("total_emails", "TOTAL EMAILS", "0", "Mails in this load", "#00f0ff"),
             ("unique_iocs", "UNIQUE IOCS", "0", "Indicators in this load", "#38bdf8"),
-            ("high_risk", "HIGH / CRITICAL RISK", "0", "Score >= 50 in this load", "#ef4444"),
+            ("high_risk", "HIGH-RISK MAILS", "0", "Mail score >= 50 in this load", "#ef4444"),
             ("active_cases", "ACTIVE CASES", "0", "Open cases (all)", "#f59e0b"),
         ]
 
@@ -565,8 +571,14 @@ class DashboardWindow(QMainWindow):
         self.ioc_table.setObjectName("iocTable")
         self.ioc_table.setColumnCount(6)
         self.ioc_table.setHorizontalHeaderLabels([
-            "Indicator Value", "Type", "Severity", "Score", "Frequency", "Last Seen"
+            "Indicator Value", "Type", "IOC Risk", "Mail Risk", "Frequency", "Last Seen"
         ])
+        for column, tip in (
+            (2, "Risk of the indicator itself (lookalike domain, threat-intel lookups, how often it appears)."),
+            (3, f"Risk of the mail(s) in this load that contain the indicator. HIGH RISK = at least one of "
+                f"them scores {MAIL_HIGH_RISK_SCORE:.0f} or more out of 100. Click the row to see the mail."),
+        ):
+            self.ioc_table.horizontalHeaderItem(column).setToolTip(tip)
         self.ioc_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.ioc_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.ioc_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
@@ -757,6 +769,7 @@ class DashboardWindow(QMainWindow):
         self.current_load_id = load_id
         self._hidden_ioc_ids = set()
         self._load_score_cache = None
+        self._mail_risk_cache = None
         self.load_dash_data()
 
     def clean_dashboard(self) -> None:
@@ -809,6 +822,23 @@ class DashboardWindow(QMainWindow):
             self._load_score_cache = cache
         return self._load_score_cache
 
+    def _load_mail_risk(self, db: Database) -> dict[int, dict[str, Any]]:
+        """Score every mail of the current load once; per indicator keep its riskiest mail."""
+        if self._mail_risk_cache is None:
+            mails = db.get_load_emails(self.current_load_id)
+            mail_scores = {eid: result.score for eid, result in score_emails(self.scorer, db, mails).items()}
+            self._load_mail_scores = mail_scores
+            risk: dict[int, dict[str, Any]] = {}
+            for ioc_id, email_ids in db.get_load_ioc_email_map(self.current_load_id).items():
+                scores = [mail_scores.get(e, 0.0) for e in email_ids]
+                risk[ioc_id] = {
+                    "max": max(scores, default=0.0),
+                    "high": sum(1 for x in scores if x >= MAIL_HIGH_RISK_SCORE),
+                    "total": len(scores),
+                }
+            self._mail_risk_cache = risk
+        return self._mail_risk_cache
+
     @staticmethod
     def _load_description(load: dict[str, Any], emails: int) -> str:
         try:
@@ -834,6 +864,7 @@ class DashboardWindow(QMainWindow):
                 return
 
             scores = self._load_scores(db)
+            mail_risk = self._load_mail_risk(db)
             raw_type = self.type_filter.currentText()
             type_filter = "" if raw_type == "All Types" else raw_type.lower().replace(" ", "_")
             # "All Types" leaves URLs out of the table (they have their own filter)
@@ -845,13 +876,14 @@ class DashboardWindow(QMainWindow):
             }
             rows = db.get_load_iocs(self.current_load_id, limit=DASH_TABLE_LIMIT, **filters)
             matching = len(db.get_load_iocs(self.current_load_id, **filters))
-            self.populate_ioc_table(rows, scores)
+            self.populate_ioc_table(rows, scores, mail_risk)
 
             visible = [i for i in scores if i not in self._hidden_ioc_ids]
             emails = db.get_load_email_count(self.current_load_id)
             self.kpi_cards["total_emails"].setText(f"{emails:,}")
             self.kpi_cards["unique_iocs"].setText(f"{len(visible):,}")
-            self.kpi_cards["high_risk"].setText(f"{sum(1 for i in visible if scores[i]['score'] >= 50):,}")
+            high_mails = sum(1 for x in self._load_mail_scores.values() if x >= MAIL_HIGH_RISK_SCORE)
+            self.kpi_cards["high_risk"].setText(f"{high_mails:,}")
 
             label = f"Showing {len(rows):,} of {matching:,} IOCs in this load"
             if not type_filter:
@@ -866,8 +898,15 @@ class DashboardWindow(QMainWindow):
         finally:
             db.close()
 
-    def populate_ioc_table(self, iocs: list[dict[str, Any]], scores: dict[int, dict[str, Any]]) -> None:
-        """Fill the indicator table (scores come from :meth:`_load_scores`)."""
+    def populate_ioc_table(
+        self,
+        iocs: list[dict[str, Any]],
+        scores: dict[int, dict[str, Any]],
+        mail_risk: dict[int, dict[str, Any]] | None = None,
+    ) -> None:
+        """Fill the indicator table (indicator scores from :meth:`_load_scores`,
+        mail risk from :meth:`_load_mail_risk`)."""
+        mail_risk = mail_risk or {}
         self.ioc_table.setRowCount(len(iocs))
         self._scored_iocs_cache = []
 
@@ -877,11 +916,12 @@ class DashboardWindow(QMainWindow):
             freq = int(ioc.get("load_frequency") or ioc.get("frequency") or 1)
             last_seen = str(ioc.get("last_seen", ""))[:19]
             score = float(info["score"])
+            risk = mail_risk.get(int(ioc["id"])) or {"max": 0.0, "high": 0, "total": 0}
             cached_item = {
                 "id": ioc["id"], "type": ioc["type"], "value": ioc["value"],
                 "frequency": freq, "last_seen": last_seen, "score": score,
                 "breakdown": info["breakdown"], "behaviour_tags": info["behaviour_tags"],
-                "enrichments": info["enrichments"],
+                "enrichments": info["enrichments"], "mail_risk": risk,
             }
             self._scored_iocs_cache.append(cached_item)
 
@@ -903,10 +943,18 @@ class DashboardWindow(QMainWindow):
             bw_layout.addWidget(RiskBadge(severity_from_score(score)))
             self.ioc_table.setCellWidget(row_idx, 2, badge_widget)
 
-            score_item = QTableWidgetItem(f"{score:.0f}/100")
-            score_item.setFont(QFont("Consolas", 9, QFont.Weight.Bold))
-            score_item.setForeground(QColor("#ef4444" if score >= 50 else ("#eab308" if score >= 25 else "#10b981")))
-            self.ioc_table.setItem(row_idx, 3, score_item)
+            high = risk["high"] > 0
+            text = "HIGH RISK" if high else "LOW RISK"
+            if high and risk["total"] > 1:
+                text += f"  ({risk['high']} of {risk['total']} mails)"
+            risk_item = QTableWidgetItem(text)
+            risk_item.setFont(QFont("Segoe UI", 9, QFont.Weight.Bold))
+            risk_item.setForeground(QColor("#ef4444" if high else "#10b981"))
+            risk_item.setToolTip(
+                f"Riskiest mail containing it scores {risk['max']:.0f}/100 "
+                f"(HIGH RISK from {MAIL_HIGH_RISK_SCORE:.0f}). "
+                f"{risk['high']} of {risk['total']} mail(s) in this load are high risk.")
+            self.ioc_table.setItem(row_idx, 3, risk_item)
 
             freq_item = QTableWidgetItem(f"{freq}×")
             freq_item.setFont(QFont("Consolas", 9))
@@ -1226,6 +1274,7 @@ class DashboardWindow(QMainWindow):
             )
             # Scores may have changed: re-score the load and redraw the table
             self._load_score_cache = None
+            self._mail_risk_cache = None
             self.load_dash_data()
             if worker in self._enrich_workers:
                 self._enrich_workers.remove(worker)
@@ -3384,4 +3433,5 @@ class DashboardWindow(QMainWindow):
                 self.current_load_id = int(load_id)
                 self._hidden_ioc_ids = set()
                 self._load_score_cache = None
+                self._mail_risk_cache = None
             self.refresh_all_data()

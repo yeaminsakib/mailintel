@@ -6,7 +6,6 @@ and clicking an indicator opens its mail on the right.
 """
 from __future__ import annotations
 
-import json
 from pathlib import Path
 
 import pytest
@@ -142,16 +141,9 @@ class TestCurrentLoad:
         _scan(window, folders["b"])
         db = Database(window.db_path)
         expected = db.count_load_iocs(window.current_load_id)
-        ip_id = next(r["id"] for r in db.get_load_iocs(window.current_load_id) if r["value"] == "45.33.32.20")
-        db.upsert_enrichment(ioc_id=ip_id, provider="virustotal", verdict="malicious", score=100.0, raw_json=json.dumps(
-            {"data": {"attributes": {"last_analysis_stats": {"malicious": 60, "suspicious": 0, "harmless": 0,
-                                                             "undetected": 0}}}}))
-        db.upsert_enrichment(ioc_id=ip_id, provider="abuseipdb", verdict="malicious", score=100.0,
-                             raw_json=json.dumps({"data": {"abuseConfidenceScore": 100}}))
         db.close()
-        window.show_load(window.current_load_id)              # re-score
         assert window.kpi_cards["unique_iocs"].text() == str(expected)     # URLs included in the count
-        assert window.kpi_cards["high_risk"].text() == "1"
+        assert window.kpi_cards["high_risk"].text() == "0"                # no high-risk mail in this load
 
     def test_rescan_of_the_same_folder_shows_it_again(self, window, folders) -> None:
         _scan(window, folders["b"])

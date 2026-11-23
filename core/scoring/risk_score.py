@@ -26,6 +26,7 @@ import logging
 import os
 import re
 from dataclasses import dataclass, field
+from email.utils import getaddresses
 from pathlib import Path
 from typing import Any
 
@@ -246,6 +247,19 @@ def _load_weights(path: Path | None = None) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 _RE_EMAIL_DOMAIN = re.compile(r"@([a-zA-Z0-9._-]+\.[a-zA-Z]{2,})")
+
+
+def _header_address_domain(value: str) -> str:
+    """Domain of the *real* address in an address header.
+
+    ``getaddresses`` separates display name and address, so
+    ``"support@paypal.com" <x@evil.org>`` gives ``evil.org`` (a regex over the
+    whole header would pick the fake ``paypal.com`` from the display name).
+    """
+    for _name, addr in getaddresses([value or ""]):
+        if "@" in addr:
+            return addr.rsplit("@", 1)[1].strip().strip("<>").lower()
+    return _extract_domain(value)
 
 
 def _extract_domain(addr: str) -> str:
@@ -721,8 +735,8 @@ class RiskScorer:
         if not from_addr or not reply_to:
             return None
 
-        from_domain = _extract_domain(from_addr)
-        reply_domain = _extract_domain(reply_to)
+        from_domain = _header_address_domain(from_addr)
+        reply_domain = _header_address_domain(reply_to)
 
         if not from_domain or not reply_domain:
             return None
