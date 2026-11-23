@@ -121,7 +121,7 @@ CREATE TABLE IF NOT EXISTS cases (
     title       TEXT    NOT NULL,
     description TEXT    NOT NULL DEFAULT '',
     notes       TEXT    NOT NULL DEFAULT '',       -- analyst investigation notes
-    status      TEXT    NOT NULL DEFAULT 'open',  -- 'open','closed','archived'
+    status      TEXT    NOT NULL DEFAULT 'open',  -- 'open','in_progress','closed','archived'
     priority    TEXT    NOT NULL DEFAULT 'medium',
     created_at  TEXT    NOT NULL,
     updated_at  TEXT    NOT NULL

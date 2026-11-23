@@ -149,7 +149,7 @@ def test_cases_page_crud(qapp, test_db_path):
 
     # Select case
     window.cases_table.selectRow(0)
-    assert "Case #1" in window.case_selected_title.text()
+    assert "CASE-0001" in window.case_selected_title.text()
     assert window.case_notes_editor.toPlainText() == "Initial note"
 
     # Update notes
@@ -248,7 +248,7 @@ def test_case_view_lists_subject_and_sender(qapp, test_db_path):
     db.add_email_to_case(cid, email["id"])
     window.load_cases_data()
     window.cases_table.selectRow(0)
-    text = window.case_emails_list.toPlainText()
+    text = window.case_saved_data.toPlainText()
     assert email["subject"] and email["subject"][:20] in text
     assert "(no subject)" not in text
     assert email["from_addr"] in text

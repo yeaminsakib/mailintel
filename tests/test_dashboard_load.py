@@ -295,7 +295,7 @@ def test_add_to_case_links_only_the_loaded_mails(window, folders, monkeypatch) -
     db.close()
     _scan(window, folders["a"])
     _scan(window, folders["b"])
-    monkeypatch.setattr(QInputDialog, "getItem", staticmethod(lambda *a, **k: (f"#{case_id}: Phish (open)", True)))
+    monkeypatch.setattr(QInputDialog, "getItem", staticmethod(lambda parent, title, label, items, *a, **k: (items[0], True)))
     window.handle_add_scan_to_case()
     db = Database(window.db_path)
     assert {e["subject"] for e in db.get_emails_for_case(case_id)} == {"New lure one", "New lure two"}

@@ -38,6 +38,7 @@ from PyQt6.QtWidgets import (
     QGridLayout,
     QHBoxLayout,
     QHeaderView,
+    QInputDialog,
     QLabel,
     QLineEdit,
     QMainWindow,
@@ -52,6 +53,7 @@ from PyQt6.QtWidgets import (
     QStackedWidget,
     QTableWidget,
     QTableWidgetItem,
+    QTabWidget,
     QTextEdit,
     QVBoxLayout,
     QWidget,
@@ -90,7 +92,7 @@ from core.ioc.flags import describe_flags
 from core.mapping.mitre_attack import MitreMapper
 from core.scoring.mail_score import score_emails, score_stored_email
 from core.scoring.risk_score import RiskScorer
-from core.storage.database import Database
+from core.storage.database import CASE_PRIORITIES, CASE_STATUSES, Database, case_code
 
 logger = logging.getLogger(__name__)
 
@@ -188,13 +190,43 @@ class RiskBadge(QLabel):
         """)
 
 
-class CreateCaseDialog(QDialog):
-    """Modal dialog to create a new investigation case in SQLite."""
+#: How each case status is shown, and its colour.
+STATUS_TEXT: dict[str, str] = {
+    "open": "Open", "in_progress": "In progress", "closed": "Closed", "archived": "Archived",
+}
+STATUS_COLOR: dict[str, str] = {
+    "open": "#00f0ff", "in_progress": "#f59e0b", "closed": "#10b981", "archived": "#64748b",
+}
+PRIORITY_COLOR: dict[str, str] = {
+    "low": "#10b981", "medium": "#eab308", "high": "#f97316", "critical": "#ef4444",
+}
 
-    def __init__(self, parent: QWidget | None = None) -> None:
+
+def local_time(value: Any) -> str:
+    """Stored UTC ISO time -> local ``YYYY-MM-DD HH:MM`` (``""`` when empty)."""
+    if not value:
+        return ""
+    try:
+        return datetime.fromisoformat(str(value)).astimezone().strftime("%Y-%m-%d %H:%M")
+    except ValueError:
+        return str(value)[:16].replace("T", " ")
+
+
+class CreateCaseDialog(QDialog):
+    """Create a case, or edit one when *case* is given. *defaults* pre-fill a new case."""
+
+    def __init__(
+        self,
+        parent: QWidget | None = None,
+        case: dict[str, Any] | None = None,
+        defaults: dict[str, Any] | None = None,
+    ) -> None:
         super().__init__(parent)
-        self.setWindowTitle("Create Investigation Case")
-        self.setFixedSize(480, 360)
+        self.case = case
+        values: dict[str, Any] = {"title": "", "priority": "high", "description": "", "notes": "",
+                                  "status": "open", **(defaults or {}), **(case or {})}
+        self.setWindowTitle(f"Edit Case {case_code(case['id'])}" if case else "Create Investigation Case")
+        self.setMinimumSize(540, 460)
         self.setStyleSheet("background-color: #1a1d24; color: #e2e8f0;")
 
         layout = QVBoxLayout(self)
@@ -204,30 +236,48 @@ class CreateCaseDialog(QDialog):
         form = QFormLayout()
         form.setSpacing(10)
 
-        self.title_input = QLineEdit()
+        id_text = case_code(case["id"]) if case else "given when the case is saved"
+        self.case_id_label = QLabel(id_text)
+        self.case_id_label.setStyleSheet("font-family: Consolas; color: #00f0ff; font-weight: 700;")
+        form.addRow("Case ID:", self.case_id_label)
+
+        self.title_input = QLineEdit(str(values["title"]))
         self.title_input.setObjectName("searchBar")
         self.title_input.setPlaceholderText("e.g. Spear-phishing Campaign #2026-04")
-        form.addRow("Case Title*:", self.title_input)
+        form.addRow("Case Name*:", self.title_input)
+
+        self.status_combo = QComboBox()
+        for key in CASE_STATUSES:
+            self.status_combo.addItem(STATUS_TEXT[key], key)
+        self.status_combo.setCurrentIndex(max(0, self.status_combo.findData(values["status"])))
+        form.addRow("Status:", self.status_combo)
 
         self.priority_combo = QComboBox()
-        self.priority_combo.addItems(["low", "medium", "high", "critical"])
-        self.priority_combo.setCurrentText("high")
+        self.priority_combo.addItems(list(CASE_PRIORITIES))
+        self.priority_combo.setCurrentText(str(values["priority"]))
         form.addRow("Priority:", self.priority_combo)
 
-        self.desc_input = QLineEdit()
+        created = local_time(case["created_at"]) if case else "now (when saved)"
+        self.created_label = QLabel(created)
+        self.created_label.setStyleSheet("color: #94a3b8;")
+        form.addRow("Created At:", self.created_label)
+
+        self.desc_input = QLineEdit(str(values["description"]))
         self.desc_input.setObjectName("searchBar")
         self.desc_input.setPlaceholderText("Brief scope or targeted department")
         form.addRow("Description:", self.desc_input)
 
         self.notes_input = QTextEdit()
-        self.notes_input.setPlaceholderText("Initial analyst notes, indicators or hypothesis...")
-        self.notes_input.setFixedHeight(100)
-        form.addRow("Initial Notes:", self.notes_input)
+        self.notes_input.setAcceptRichText(False)
+        self.notes_input.setPlainText(str(values["notes"]))
+        self.notes_input.setPlaceholderText("Analyst notes, indicators or hypothesis...")
+        self.notes_input.setMinimumHeight(120)
+        form.addRow("Notes:", self.notes_input)
 
         layout.addLayout(form)
 
         button_box = QDialogButtonBox(
-            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
+            QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel
         )
         button_box.accepted.connect(self.validate_and_accept)
         button_box.rejected.connect(self.reject)
@@ -235,13 +285,14 @@ class CreateCaseDialog(QDialog):
 
     def validate_and_accept(self) -> None:
         if not self.title_input.text().strip():
-            QMessageBox.warning(self, "Validation Error", "Case title is required.")
+            QMessageBox.warning(self, "Validation Error", "Case name is required.")
             return
         self.accept()
 
     def get_data(self) -> dict[str, str]:
         return {
             "title": self.title_input.text().strip(),
+            "status": str(self.status_combo.currentData() or "open"),
             "priority": self.priority_combo.currentText(),
             "description": self.desc_input.text().strip(),
             "notes": self.notes_input.toPlainText().strip(),
@@ -991,6 +1042,7 @@ class DashboardWindow(QMainWindow):
         while self.drawer_content_layout.count():
             child = self.drawer_content_layout.takeAt(0)
             if child.widget():
+                child.widget().hide()
                 child.widget().deleteLater()
             elif child.layout():
                 self._delete_layout(child.layout())
@@ -999,6 +1051,7 @@ class DashboardWindow(QMainWindow):
         while layout.count():
             child = layout.takeAt(0)
             if child.widget():
+                child.widget().hide()
                 child.widget().deleteLater()
             elif child.layout():
                 self._delete_layout(child.layout())
@@ -1093,10 +1146,16 @@ class DashboardWindow(QMainWindow):
         self.drawer_content_layout.addStretch()
         self._render_mail(mails[0])
 
-    def _render_mail(self, mail: dict[str, Any]) -> None:
-        """Full view of one stored mail (all text shown as plain text)."""
-        self._delete_layout(self.mail_body_layout)
-        add = self.mail_body_layout.addWidget
+    def _render_mail(self, mail: dict[str, Any], layout: QVBoxLayout | None = None,
+                     case_actions: bool = True) -> None:
+        """Full view of one stored mail (all text shown as plain text).
+
+        *layout* defaults to the Dashboard mail view; *case_actions* adds the
+        "Create case from this mail" / "Add to existing case" buttons.
+        """
+        target = layout if layout is not None else self.mail_body_layout
+        self._delete_layout(target)
+        add = target.addWidget
 
         def loads(value: Any, default: Any) -> Any:
             try:
@@ -1114,6 +1173,7 @@ class DashboardWindow(QMainWindow):
             iocs = db.get_iocs_for_email(int(mail["id"]))
             attachments = db.get_attachments_for_email(int(mail["id"]))
             enrichments = {int(i["id"]): db.get_enrichments_for_ioc(int(i["id"])) for i in iocs}
+            in_cases = db.get_cases_for_email(int(mail["id"]))
         finally:
             db.close()
         result = score_stored_email(self.scorer, mail, iocs, attachments, enrichments)
@@ -1124,7 +1184,12 @@ class DashboardWindow(QMainWindow):
         verdict.addWidget(RiskBadge(severity_from_score(result.score)))
         verdict.addWidget(self._mail_label(f"Mail risk score {result.score:.0f}/100",
                                            "color: #e2e8f0; font-size: 12px; font-weight: 700;"), 1)
-        self.mail_body_layout.addLayout(verdict)
+        target.addLayout(verdict)
+        if case_actions:
+            self._add_case_actions(target, mail, result.score, in_cases)
+        elif in_cases:
+            add(self._mail_label("In case(s): " + ", ".join(case_code(c["id"]) for c in in_cases),
+                                 "color: #38bdf8; font-size: 11px;"))
 
         form = QFormLayout()
         form.setHorizontalSpacing(10)
@@ -1146,7 +1211,7 @@ class DashboardWindow(QMainWindow):
         ):
             if value:
                 form.addRow(self._mail_heading(name), self._mail_label(str(value)))
-        self.mail_body_layout.addLayout(form)
+        target.addLayout(form)
 
         flags = describe_flags(mail)
         if flags:
@@ -1170,7 +1235,7 @@ class DashboardWindow(QMainWindow):
         add(self._mail_heading(f"INDICATORS IN THIS MAIL ({len(iocs)})"))
         ioc_table = self._plain_table(["Type", "Value", "Where"], [
             (str(i["type"]), str(i["value"]), str(i.get("context") or "")) for i in iocs])
-        selected_id = int(getattr(self, "_mail_view_ioc", {}).get("id", -1))
+        selected_id = int(getattr(self, "_mail_view_ioc", {}).get("id", -1)) if case_actions else -1
         for r, i in enumerate(iocs):
             if int(i["id"]) == selected_id:
                 ioc_table.selectRow(r)
@@ -1191,6 +1256,94 @@ class DashboardWindow(QMainWindow):
                           "(No body text stored - this mail was loaded with an older version. "
                           "Scan its folder again to store it.)")
         add(body)
+
+    def _add_case_actions(self, target: QVBoxLayout, mail: dict[str, Any], score: float,
+                          in_cases: list[dict[str, Any]]) -> None:
+        """Buttons under the verdict: open a case from this mail, or add it to one."""
+        high = score >= MAIL_HIGH_RISK_SCORE
+        colour = "#ef4444" if high else "#00f0ff"
+        row = QHBoxLayout()
+        self.mail_create_case_btn = QPushButton("📁 Create case from this mail")
+        self.mail_create_case_btn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        self.mail_create_case_btn.setToolTip(
+            "Open a new investigation case with this mail as its first evidence."
+            + ("  This mail is HIGH RISK." if high else ""))
+        self.mail_create_case_btn.setStyleSheet(f"""
+            QPushButton {{ background: transparent; color: {colour}; border: 1px solid {colour};
+                           border-radius: 5px; padding: 5px 10px; font-weight: 700; font-size: 11px; }}
+            QPushButton:hover {{ background: {colour}; color: #0a0e17; }}
+        """)
+        self.mail_create_case_btn.clicked.connect(
+            lambda _=False, m=mail, sc=score: self.create_case_from_mail(m, sc))
+        self.mail_add_case_btn = QPushButton("➕ Add to existing case")
+        self.mail_add_case_btn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        self.mail_add_case_btn.setStyleSheet("""
+            QPushButton { background: transparent; color: #94a3b8; border: 1px solid #2a3242;
+                          border-radius: 5px; padding: 5px 10px; font-weight: 700; font-size: 11px; }
+            QPushButton:hover { color: #ffffff; border-color: #94a3b8; }
+        """)
+        self.mail_add_case_btn.clicked.connect(lambda _=False, m=mail: self.add_mail_to_existing_case(m))
+        row.addWidget(self.mail_create_case_btn)
+        row.addWidget(self.mail_add_case_btn)
+        row.addStretch()
+        target.addLayout(row)
+        if in_cases:
+            target.addWidget(self._mail_label(
+                "Already in case: " + ", ".join(f"{case_code(c['id'])} ({c['title']})" for c in in_cases),
+                "color: #38bdf8; font-size: 11px;"))
+
+    def create_case_from_mail(self, mail: dict[str, Any], score: float = 0.0) -> int | None:
+        """Open a new case pre-filled from *mail* and link the mail to it."""
+        subject = str(mail.get("subject") or mail.get("filename") or "(no subject)")
+        high = score >= MAIL_HIGH_RISK_SCORE
+        risk = f"{'HIGH RISK' if high else 'LOW RISK'} ({score:.0f}/100)"
+        defaults = {
+            "title": f"{'Phishing' if high else 'Suspicious mail'}: {subject}"[:120],
+            "priority": "high" if high else "medium",
+            "description": f"Opened from mail {mail.get('filename', '')} - mail risk {risk}",
+            "notes": (f"Case opened from this mail:\n  Subject: {subject}\n"
+                      f"  From: {mail.get('from_addr', '')}\n"
+                      f"  File: {mail.get('filepath') or mail.get('filename', '')}\n"
+                      f"  Mail risk: {risk}"),
+        }
+        dlg = CreateCaseDialog(self, defaults=defaults)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return None
+        cid = self._save_new_case(dlg.get_data())
+        db = self.get_db()
+        try:
+            db.add_email_to_case(cid, int(mail["id"]))
+        finally:
+            db.close()
+        self._after_case_change(cid)
+        self.statusBar().showMessage(
+            f"✓ {case_code(cid)} created with this mail. See it on the Cases page.", 6000)
+        self._rerender_dashboard_mail(mail)
+        return cid
+
+    def add_mail_to_existing_case(self, mail: dict[str, Any]) -> int | None:
+        """Link *mail* to a case the analyst picks."""
+        subject = str(mail.get("subject") or mail.get("filename") or "(no subject)")
+        cid = self._choose_case("Add mail to case", f"Add the mail '{subject[:60]}' to which case?")
+        if cid is None:
+            return None
+        db = self.get_db()
+        try:
+            db.add_email_to_case(cid, int(mail["id"]))
+        finally:
+            db.close()
+        self._after_case_change(cid)
+        self.statusBar().showMessage(f"✓ Mail added to {case_code(cid)}.", 5000)
+        self._rerender_dashboard_mail(mail)
+        return cid
+
+    def _rerender_dashboard_mail(self, mail: dict[str, Any]) -> None:
+        """Redraw the open Dashboard mail so its "Already in case" line is current."""
+        if hasattr(self, "mail_body_layout"):
+            try:
+                self._render_mail(mail)
+            except RuntimeError:  # the mail view was rebuilt meanwhile
+                pass
 
     # =========================================================================
     # CONTEXT MENU & DEFANG / RE-ENRICH ACTIONS
@@ -1289,131 +1442,146 @@ class DashboardWindow(QMainWindow):
         self._enrich_workers.append(worker)
         worker.start()
 
-    def add_ioc_to_case_prompt(self, ioc_id: int, ioc_val: str) -> None:
-        """Prompt user to add this IOC to an existing or new case."""
-        from PyQt6.QtWidgets import QInputDialog
+    # =========================================================================
+    # CASE HELPERS (shared by the Dashboard, the mail view and the Cases page)
+    # =========================================================================
+    @staticmethod
+    def _case_label(case: dict[str, Any]) -> str:
+        status = STATUS_TEXT.get(str(case.get("status")), str(case.get("status")))
+        return f"{case_code(case['id'])}   {case['title']}   [{status}]"
+
+    def _choose_case(self, title: str, prompt: str) -> int | None:
+        """Let the analyst pick a case (or create the first one). Returns its id or None."""
         db = self.get_db()
         try:
             cases = db.get_all_cases()
-            if not cases:
-                reply = QMessageBox.question(
-                    self,
-                    "No Cases Found",
-                    "No investigation cases exist yet.\n\nWould you like to create a new case now?",
-                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                )
-                if reply == QMessageBox.StandardButton.Yes:
-                    db.close()
-                    self.handle_create_case()
-                return
-
-            case_titles = [f"#{c['id']}: {c['title']} ({c['status']})" for c in cases]
-            chosen, ok = QInputDialog.getItem(
-                self, "Add IOC to Case",
-                f"Select a case for indicator  '{ioc_val}':",
-                case_titles, 0, False,
-            )
-            if ok and chosen:
-                case_id = int(chosen.split(":")[0].replace("#", ""))
-                case = db.get_case(case_id)
-                if case:
-                    existing = case.get("notes", "")
-                    updated = f"{existing}\n• [IOC] {ioc_val}".strip()
-                    db.update_case_notes(case_id, updated)
-                    self.statusBar().showMessage(
-                        f"✓ Added IOC '{ioc_val}' to Case #{case_id}", 4000
-                    )
         finally:
             db.close()
-
-    def handle_add_scan_to_case(self) -> None:
-        """Link the mails of the current load to a chosen case (called from Dash page)."""
-        from PyQt6.QtWidgets import QInputDialog
-        db = self.get_db()
-        try:
-            cases = db.get_all_cases()
-            if not cases:
-                reply = QMessageBox.question(
-                    self,
-                    "No Cases Found",
-                    "No investigation cases exist yet.\n\nWould you like to create a new case now?",
-                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                )
-                if reply == QMessageBox.StandardButton.Yes:
-                    db.close()
-                    self.handle_create_case()
-                return
-
-            case_titles = [f"#{c['id']}: {c['title']} ({c['status']})" for c in cases]
-            chosen, ok = QInputDialog.getItem(
-                self, "Add Scan Results to Case",
-                "Link the loaded emails to which case?",
-                case_titles, 0, False,
-            )
-            if ok and chosen:
-                case_id = int(chosen.split(":")[0].replace("#", ""))
-                email_ids = db.get_load_email_ids(self.current_load_id) if self.current_load_id else []
-                linked = 0
-                for email_id in email_ids:
-                    db.add_email_to_case(case_id, email_id)
-                    linked += 1
-                db.batch_commit()
-                self.statusBar().showMessage(
-                    f"✓ Linked {linked} email(s) to Case #{case_id}", 5000
-                )
-        finally:
-            db.close()
-
-    def handle_add_all_db_emails_to_case(self) -> None:
-        """Add all emails in the DB to the currently selected case."""
-        if not hasattr(self, "_active_case") or not self._active_case:
-            return
-        cid = self._active_case["id"]
-        db = self.get_db()
-        try:
-            emails = db.get_all_emails()
-            if not emails:
-                QMessageBox.information(
-                    self, "No Emails",
-                    "No emails in the database yet.\nPlease scan an .eml folder first."
-                )
-                return
-            confirm = QMessageBox.question(
-                self,
-                "Confirm",
-                f"Add all {len(emails)} email(s) from the database to Case #{cid}?",
+        if not cases:
+            reply = QMessageBox.question(
+                self, "No Cases Found",
+                "No investigation case exists yet.\n\nWould you like to create a new case now?",
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             )
-            if confirm != QMessageBox.StandardButton.Yes:
-                return
-            for email in emails:
-                db.add_email_to_case(cid, email["id"])
-            db.batch_commit()
-            count = db.get_email_count_for_case(cid)
-            self.case_email_count_label.setText(f"📧 {count} email(s) linked")
-            linked_emails = db.get_emails_for_case(cid)
-            lines = [
-                f"{e.get('subject', '(no subject)')[:55]}  [{e.get('from_addr', '')}]"
-                for e in linked_emails[:10]
-            ]
-            if count > 10:
-                lines.append(f"... and {count - 10} more")
-            self.case_emails_list.setPlainText("\n".join(lines))
-            self.statusBar().showMessage(
-                f"✓ Added {len(emails)} email(s) to Case #{cid}", 5000
-            )
+            return self.handle_create_case() if reply == QMessageBox.StandardButton.Yes else None
+        labels = [self._case_label(c) for c in cases]
+        chosen, ok = QInputDialog.getItem(self, title, prompt, labels, 0, False)
+        if not ok or chosen not in labels:
+            return None
+        return int(cases[labels.index(chosen)]["id"])
+
+    def _save_new_case(self, data: dict[str, str]) -> int:
+        db = self.get_db()
+        try:
+            cid = db.create_case(title=data["title"], description=data["description"],
+                                 notes=data["notes"], priority=data["priority"])
+            if data.get("status", "open") != "open":
+                db.update_case(cid, status=data["status"])
+            return cid
         finally:
             db.close()
 
+    def _after_case_change(self, case_id: int | None = None) -> None:
+        """Refresh the Cases page and the Dashboard "active cases" card."""
+        self.load_cases_data(select_id=case_id)
+        db = self.get_db()
+        try:
+            self.kpi_cards["active_cases"].setText(str(db.get_case_stats().get("open", 0)))
+        finally:
+            db.close()
+
+    def add_ioc_to_case_prompt(self, ioc_id: int, ioc_val: str) -> None:
+        """Note an indicator in a chosen case."""
+        cid = self._choose_case("Add IOC to Case", f"Note the indicator  '{ioc_val}'  in which case?")
+        if cid is None:
+            return
+        db = self.get_db()
+        try:
+            case = db.get_case(cid)
+            if case:
+                db.update_case_notes(cid, f"{case.get('notes', '')}\n• [IOC] {ioc_val}".strip())
+        finally:
+            db.close()
+        self._after_case_change(cid)
+        self.statusBar().showMessage(f"✓ Added IOC '{ioc_val}' to {case_code(cid)}", 4000)
+
+    def handle_add_scan_to_case(self) -> None:
+        """Link the mails of the current load to a chosen case (Dashboard button)."""
+        if self.current_load_id is None:
+            return
+        self._link_load_to_case(self.current_load_id)
+
+    def _link_load_to_case(self, load_id: int) -> None:
+        cid = self._choose_case("Add Scan Results to Case", "Link the mails of this scan to which case?")
+        if cid is None:
+            return
+        db = self.get_db()
+        try:
+            email_ids = db.get_load_email_ids(load_id)
+            for email_id in email_ids:
+                db.add_email_to_case(cid, email_id)
+            db.batch_commit()
+        finally:
+            db.close()
+        self._after_case_change(cid)
+        self.statusBar().showMessage(f"✓ Linked {len(email_ids)} mail(s) to {case_code(cid)}", 5000)
+
+    @staticmethod
+    def _cell(text: Any, color: str = "#cbd5e1", bold: bool = False, mono: bool = False) -> QTableWidgetItem:
+        item = QTableWidgetItem(str(text))
+        item.setFont(QFont("Consolas" if mono else "Segoe UI", 9,
+                           QFont.Weight.Bold if bold else QFont.Weight.Normal))
+        item.setForeground(QColor(color))
+        item.setToolTip(str(text))
+        return item
+
+    @staticmethod
+    def _data_table(headers: list[str], stretch: int) -> QTableWidget:
+        table = QTableWidget(0, len(headers))
+        table.setObjectName("iocTable")
+        table.setHorizontalHeaderLabels(headers)
+        table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        table.setShowGrid(False)
+        table.setWordWrap(False)
+        table.setTextElideMode(Qt.TextElideMode.ElideRight)
+        table.verticalHeader().setVisible(False)
+        hdr = table.horizontalHeader()
+        for c in range(len(headers)):
+            hdr.setSectionResizeMode(c, QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setSectionResizeMode(stretch, QHeaderView.ResizeMode.Stretch)
+        return table
+
+    @staticmethod
+    def _small_button(text: str, colour: str) -> QPushButton:
+        btn = QPushButton(text)
+        btn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        btn.setStyleSheet(f"""
+            QPushButton {{ background: transparent; color: {colour}; border: 1px solid {colour};
+                           border-radius: 5px; padding: 5px 12px; font-weight: 700; font-size: 11px; }}
+            QPushButton:hover {{ background: {colour}; color: #0a0e17; }}
+            QPushButton:disabled {{ color: #4a5568; border-color: #2d3748; background: transparent; }}
+        """)
+        return btn
+
+    _TAB_STYLE = """
+        QTabWidget::pane { border: 1px solid #2a3242; border-radius: 6px; background: #161920; top: -1px; }
+        QTabBar::tab { background: #1a1d24; color: #94a3b8; padding: 7px 16px; border: 1px solid #2a3242;
+                       border-bottom: none; border-top-left-radius: 6px; border-top-right-radius: 6px;
+                       margin-right: 2px; font-weight: 700; }
+        QTabBar::tab:selected { background: #202530; color: #00f0ff; }
+    """
+
     # =========================================================================
-    # PAGE 1: CASES PAGE
+    # PAGE 1: CASES PAGE (saved cases + scan history by date)
     # =========================================================================
     def create_cases_page(self) -> QWidget:
         page = QWidget()
         page.setObjectName("contentContainer")
         layout = QVBoxLayout(page)
         layout.setContentsMargins(28, 22, 28, 22)
-        layout.setSpacing(16)
+        layout.setSpacing(14)
 
         # Header Row
         top_row = QHBoxLayout()
@@ -1421,12 +1589,11 @@ class DashboardWindow(QMainWindow):
         title_box.setSpacing(2)
         h = QLabel("Forensic Incident Cases")
         h.setObjectName("headerTitle")
-        sub = QLabel("Analyst incident management, mailbox evidence dossiers, and notes")
+        sub = QLabel("Saved investigation cases with their mails, and every scan by date")
         sub.setObjectName("headerSubtitle")
         title_box.addWidget(h)
         title_box.addWidget(sub)
         top_row.addLayout(title_box)
-
         top_row.addStretch()
 
         new_case_btn = QPushButton("➕ New Investigation Case")
@@ -1456,19 +1623,17 @@ class DashboardWindow(QMainWindow):
         """)
         export_btn.clicked.connect(self.handle_export_dialog)
         top_row.addWidget(export_btn)
-
         layout.addLayout(top_row)
 
         # Metric Cards Row
         metrics_box = QHBoxLayout()
         metrics_box.setSpacing(14)
         self.case_metric_labels: dict[str, QLabel] = {}
-
         for key, title, col in [
-            ("open", "OPEN INVESTIGATIONS", "#00f0ff"),
-            ("high_priority", "HIGH PRIORITY", "#f97316"),
-            ("closed", "RESOLVED CASES", "#10b981"),
-            ("total", "TOTAL DOSSIERS", "#38bdf8"),
+            ("open", "ACTIVE CASES (OPEN + IN PROGRESS)", "#00f0ff"),
+            ("high_priority", "HIGH / CRITICAL PRIORITY", "#f97316"),
+            ("closed", "CLOSED CASES", "#10b981"),
+            ("total", "ALL SAVED CASES", "#38bdf8"),
         ]:
             card = QFrame()
             card.setObjectName("metricCard")
@@ -1479,334 +1644,607 @@ class DashboardWindow(QMainWindow):
                 }}
             """)
             cl = QVBoxLayout(card)
-            cl.setContentsMargins(14, 10, 14, 10)
+            cl.setContentsMargins(14, 8, 14, 8)
             t = QLabel(title)
             t.setObjectName("metricSubTitle")
             v = QLabel("0")
-            v.setStyleSheet(f"font-size: 24px; font-weight: 800; color: {col}; font-family: 'Consolas';")
+            v.setStyleSheet(f"font-size: 22px; font-weight: 800; color: {col}; font-family: 'Consolas';")
             cl.addWidget(t)
             cl.addWidget(v)
             metrics_box.addWidget(card)
             self.case_metric_labels[key] = v
-
         layout.addLayout(metrics_box)
 
-        # Cases Splitter (Table Left, Dossier/Notes Right)
-        cases_splitter = QSplitter(Qt.Orientation.Horizontal)
-        cases_splitter.setChildrenCollapsible(False)
+        self.cases_tabs = QTabWidget()
+        self.cases_tabs.setStyleSheet(self._TAB_STYLE)
+        self.cases_tabs.addTab(self._build_case_browser(), "📁  Cases")
+        self.cases_tabs.addTab(self._build_scan_history(), "🕘  Scan History (by date)")
+        layout.addWidget(self.cases_tabs, 1)
 
-        # Table Container
+        self._active_case: dict[str, Any] | None = None
+        self._case_mails: list[dict[str, Any]] = []
+        self._case_mail_scores: dict[int, float] = {}
+        self._scan_loads: list[dict[str, Any]] = []
+        self._clear_case_panel()
+        return page
+
+    def _build_case_browser(self) -> QWidget:
+        splitter = QSplitter(Qt.Orientation.Horizontal)
+        splitter.setChildrenCollapsible(False)
+
+        # ---- left: saved cases
         table_card = QFrame()
         table_card.setObjectName("tableContainer")
         tc_lay = QVBoxLayout(table_card)
-        tc_lay.setContentsMargins(14, 12, 14, 12)
-        tc_lay.setSpacing(8)
-
-        t_lbl = QLabel("Active Case Dossiers")
+        tc_lay.setContentsMargins(12, 10, 12, 10)
+        tc_lay.setSpacing(6)
+        t_lbl = QLabel("Saved Cases")
         t_lbl.setObjectName("sectionTitle")
         tc_lay.addWidget(t_lbl)
+        hint = QLabel("Click a case to see its mails. Double-click or right-click to edit, close or delete.")
+        hint.setStyleSheet("color: #64748b; font-size: 11px;")
+        hint.setWordWrap(True)
+        tc_lay.addWidget(hint)
 
-        self.cases_table = QTableWidget()
-        self.cases_table.setObjectName("iocTable")
-        self.cases_table.setColumnCount(5)
-        self.cases_table.setHorizontalHeaderLabels([
-            "Case ID", "Title", "Priority", "Status", "Created At"
-        ])
-        self.cases_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        self.cases_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        self.cases_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
-        self.cases_table.setShowGrid(False)
-        self.cases_table.verticalHeader().setVisible(False)
+        self.cases_table = self._data_table(
+            ["Case ID", "Case Name", "Status", "Priority", "Mails", "Created At"], stretch=1)
         self.cases_table.itemSelectionChanged.connect(self.on_case_table_selection_changed)
-
-        chdr = self.cases_table.horizontalHeader()
-        chdr.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
-        chdr.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
-        chdr.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
-        chdr.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
-        chdr.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
-
+        self.cases_table.cellDoubleClicked.connect(lambda *_: self.handle_edit_case())
+        self.cases_table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.cases_table.customContextMenuRequested.connect(self.on_case_context_menu)
         tc_lay.addWidget(self.cases_table)
-        cases_splitter.addWidget(table_card)
+        splitter.addWidget(table_card)
 
-        # Case Dossier Details & Notes Editor
+        # ---- right: the selected case
         self.case_details_card = QFrame()
         self.case_details_card.setObjectName("rightSidebar")
-        self.case_details_card.setMinimumWidth(380)
+        self.case_details_card.setMinimumWidth(460)
         cd_layout = QVBoxLayout(self.case_details_card)
-        cd_layout.setContentsMargins(16, 14, 16, 14)
-        cd_layout.setSpacing(10)
+        cd_layout.setContentsMargins(14, 12, 14, 12)
+        cd_layout.setSpacing(8)
 
-        cd_title = QLabel("CASE DOSSIER & ANALYST NOTES")
+        cd_title = QLabel("CASE DETAILS")
         cd_title.setObjectName("rightSidebarTitle")
         cd_layout.addWidget(cd_title)
 
-        self.case_selected_title = QLabel("Select a case to view or edit notes")
+        self.case_selected_title = QLabel("")
+        self.case_selected_title.setTextFormat(Qt.TextFormat.PlainText)
         self.case_selected_title.setStyleSheet("font-size: 14px; font-weight: 700; color: #00f0ff;")
         self.case_selected_title.setWordWrap(True)
         cd_layout.addWidget(self.case_selected_title)
 
-        self.case_status_btn = QPushButton("Toggle Case Status")
-        self.case_status_btn.setEnabled(False)
-        self.case_status_btn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        self.case_info_label = self._mail_label("", "color: #cbd5e1; font-size: 11px; font-family: Consolas;")
+        cd_layout.addWidget(self.case_info_label)
+
+        btn_row = QHBoxLayout()
+        self.edit_case_btn = self._small_button("✏️ Edit / Update", "#00f0ff")
+        self.edit_case_btn.clicked.connect(self.handle_edit_case)
+        self.case_status_btn = self._small_button("Close Case", "#10b981")
         self.case_status_btn.clicked.connect(self.handle_toggle_case_status)
-        cd_layout.addWidget(self.case_status_btn)
-
-        self.case_desc_label = QLabel("")
-        self.case_desc_label.setStyleSheet("color: #94a3b8; font-size: 11px;")
-        self.case_desc_label.setWordWrap(True)
-        cd_layout.addWidget(self.case_desc_label)
-
-        # --- Evidence counter + Add emails button ---
-        evidence_row = QHBoxLayout()
-        self.case_email_count_label = QLabel("📧 0 emails linked")
-        self.case_email_count_label.setStyleSheet(
-            "color: #38bdf8; font-size: 11px; font-weight: 700;"
-        )
-        evidence_row.addWidget(self.case_email_count_label)
-        evidence_row.addStretch()
-
-        self.add_db_emails_btn = QPushButton("+ Add All DB Emails")
-        self.add_db_emails_btn.setEnabled(False)
-        self.add_db_emails_btn.setFixedHeight(28)
-        self.add_db_emails_btn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
-        self.add_db_emails_btn.setStyleSheet("""
-            QPushButton {
-                background: rgba(16, 185, 129, 0.15); color: #10b981;
-                border: 1px solid #10b981; border-radius: 5px;
-                font-size: 11px; font-weight: 700; padding: 0 10px;
-            }
-            QPushButton:hover { background: #10b981; color: #0a0e17; }
-            QPushButton:disabled { color: #4a5568; border-color: #2d3748; background: transparent; }
-        """)
-        self.add_db_emails_btn.clicked.connect(self.handle_add_all_db_emails_to_case)
-        evidence_row.addWidget(self.add_db_emails_btn)
-        cd_layout.addLayout(evidence_row)
-
-        # Linked emails mini-list
-        self.case_emails_list = QPlainTextEdit()
-        self.case_emails_list.setReadOnly(True)
-        self.case_emails_list.setMaximumHeight(90)
-        self.case_emails_list.setPlaceholderText("No emails linked to this case yet.")
-        self.case_emails_list.setStyleSheet(
-            "background: #161920; color: #64748b; font-size: 10px; "
-            "border: 1px solid #2a3242; border-radius: 5px; padding: 4px;"
-        )
-        cd_layout.addWidget(self.case_emails_list)
-
-        notes_header = QLabel("Analyst Investigation Notes:")
-        notes_header.setObjectName("metricSubTitle")
-        cd_layout.addWidget(notes_header)
-
-        self.case_notes_editor = QTextEdit()
-        self.case_notes_editor.setPlaceholderText("Write investigation findings, IOC links, timeline...")
-        cd_layout.addWidget(self.case_notes_editor, 1)
-
-        notes_btn_row = QHBoxLayout()
-        self.save_notes_btn = QPushButton("💾 Save Notes")
-        self.save_notes_btn.setEnabled(False)
-        self.save_notes_btn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
-        self.save_notes_btn.setStyleSheet("""
-            QPushButton {
-                background: rgba(0, 240, 255, 0.15); color: #00f0ff; border: 1px solid #00f0ff;
-                border-radius: 6px; padding: 6px 14px; font-weight: 700;
-            }
-            QPushButton:hover { background: #00f0ff; color: #0a0e17; }
-        """)
-        self.save_notes_btn.clicked.connect(self.handle_save_case_notes)
-        notes_btn_row.addWidget(self.save_notes_btn)
-
-        self.delete_case_btn = QPushButton("🗑 Delete Case")
-        self.delete_case_btn.setEnabled(False)
-        self.delete_case_btn.setStyleSheet("""
-            QPushButton {
-                background: rgba(239, 68, 68, 0.15); color: #ef4444; border: 1px solid #ef4444;
-                border-radius: 6px; padding: 6px 14px; font-weight: 700;
-            }
-            QPushButton:hover { background: #ef4444; color: #ffffff; }
-        """)
+        self.delete_case_btn = self._small_button("🗑 Delete Case", "#ef4444")
         self.delete_case_btn.clicked.connect(self.handle_delete_case)
-        notes_btn_row.addWidget(self.delete_case_btn)
+        for b in (self.edit_case_btn, self.case_status_btn, self.delete_case_btn):
+            btn_row.addWidget(b)
+        btn_row.addStretch()
+        cd_layout.addLayout(btn_row)
 
-        cd_layout.addLayout(notes_btn_row)
+        self.case_detail_tabs = QTabWidget()
+        self.case_detail_tabs.setStyleSheet(self._TAB_STYLE)
 
-        cases_splitter.addWidget(self.case_details_card)
-        cases_splitter.setStretchFactor(0, 3)
-        cases_splitter.setStretchFactor(1, 2)
-        layout.addWidget(cases_splitter, 1)
+        # tab 1: mails of the case + the selected mail
+        mails_tab = QSplitter(Qt.Orientation.Vertical)
+        mails_tab.setChildrenCollapsible(False)
+        top = QWidget()
+        top_lay = QVBoxLayout(top)
+        top_lay.setContentsMargins(6, 6, 6, 0)
+        top_lay.setSpacing(6)
+        self.case_mails_table = self._data_table(
+            ["Subject", "From", "Mail Risk", "Scanned", "Added"], stretch=0)
+        self.case_mails_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Interactive)
+        self.case_mails_table.setColumnWidth(1, 150)
+        self.case_mails_table.itemSelectionChanged.connect(self.on_case_mail_selected)
+        top_lay.addWidget(self.case_mails_table)
+        mail_btns = QHBoxLayout()
+        self.remove_case_mail_btn = self._small_button("➖ Remove selected mail from case", "#f59e0b")
+        self.remove_case_mail_btn.clicked.connect(self.handle_remove_case_mail)
+        mail_btns.addWidget(self.remove_case_mail_btn)
+        mail_btns.addStretch()
+        top_lay.addLayout(mail_btns)
+        mails_tab.addWidget(top)
 
-        return page
+        self.case_mail_scroll = QScrollArea()
+        self.case_mail_scroll.setWidgetResizable(True)
+        self.case_mail_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.case_mail_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.case_mail_scroll.setStyleSheet("background: transparent;")
+        mail_view = QWidget()
+        self.case_mail_body_layout = QVBoxLayout(mail_view)
+        self.case_mail_body_layout.setContentsMargins(8, 8, 8, 8)
+        self.case_mail_body_layout.setSpacing(8)
+        self.case_mail_scroll.setWidget(mail_view)
+        mails_tab.addWidget(self.case_mail_scroll)
+        mails_tab.setSizes([220, 420])
+        self.case_detail_tabs.addTab(mails_tab, "Mails (0)")
 
-    def load_cases_data(self) -> None:
-        """Load cases and statistics from SQLite."""
+        # tab 2: everything saved in the case, as text
+        self.case_saved_data = QPlainTextEdit()
+        self.case_saved_data.setReadOnly(True)
+        self.case_saved_data.setStyleSheet(
+            "background: #161920; color: #cbd5e1; font-family: Consolas; font-size: 11px; border: none;")
+        self.case_detail_tabs.addTab(self.case_saved_data, "Saved data")
+
+        # tab 3: analyst notes
+        notes_tab = QWidget()
+        notes_lay = QVBoxLayout(notes_tab)
+        notes_lay.setContentsMargins(6, 6, 6, 6)
+        self.case_notes_editor = QTextEdit()
+        self.case_notes_editor.setAcceptRichText(False)
+        self.case_notes_editor.setPlaceholderText("Write investigation findings, IOC links, timeline...")
+        notes_lay.addWidget(self.case_notes_editor, 1)
+        self.save_notes_btn = self._small_button("💾 Save Notes", "#00f0ff")
+        self.save_notes_btn.clicked.connect(self.handle_save_case_notes)
+        notes_lay.addWidget(self.save_notes_btn, 0, Qt.AlignmentFlag.AlignLeft)
+        self.case_detail_tabs.addTab(notes_tab, "Notes")
+
+        cd_layout.addWidget(self.case_detail_tabs, 1)
+        splitter.addWidget(self.case_details_card)
+        splitter.setStretchFactor(0, 2)
+        splitter.setStretchFactor(1, 3)
+        return splitter
+
+    # ---- cases: list ---------------------------------------------------------
+    def load_cases_data(self, select_id: int | None = None) -> None:
+        """Reload the saved cases (keeps the selected case) and the scan history."""
+        keep = select_id if select_id is not None else (self._active_case or {}).get("id")
         db = self.get_db()
         try:
             stats = db.get_case_stats()
-            for k in ["open", "high_priority", "closed", "total"]:
-                if k in self.case_metric_labels:
-                    self.case_metric_labels[k].setText(str(stats.get(k, 0)))
-
             cases = db.get_all_cases()
-            self.cases_table.setRowCount(len(cases))
-
-            for row_idx, c in enumerate(cases):
-                cid = c["id"]
-                title = c["title"]
-                priority = c.get("priority", "medium")
-                status = c.get("status", "open")
-                created = str(c.get("created_at", ""))[:19]
-
-                id_item = QTableWidgetItem(f"#{cid}")
-                id_item.setData(Qt.ItemDataRole.UserRole, c)
-                id_item.setFont(QFont("Consolas", 10))
-                self.cases_table.setItem(row_idx, 0, id_item)
-
-                title_item = QTableWidgetItem(title)
-                title_item.setFont(QFont("Segoe UI", 10, QFont.Weight.Bold))
-                title_item.setForeground(QColor("#f1f5f9"))
-                self.cases_table.setItem(row_idx, 1, title_item)
-
-                p_item = QTableWidgetItem(priority.upper())
-                p_item.setFont(QFont("Segoe UI", 9, QFont.Weight.Bold))
-                p_col = "#ef4444" if priority in ("high", "critical") else "#eab308"
-                p_item.setForeground(QColor(p_col))
-                self.cases_table.setItem(row_idx, 2, p_item)
-
-                s_item = QTableWidgetItem(status.upper())
-                s_item.setFont(QFont("Segoe UI", 9, QFont.Weight.Bold))
-                s_col = "#00f0ff" if status == "open" else "#10b981"
-                s_item.setForeground(QColor(s_col))
-                self.cases_table.setItem(row_idx, 3, s_item)
-
-                dt_item = QTableWidgetItem(created.replace("T", " "))
-                dt_item.setFont(QFont("Segoe UI", 9))
-                dt_item.setForeground(QColor("#64748b"))
-                self.cases_table.setItem(row_idx, 4, dt_item)
-
-                self.cases_table.setRowHeight(row_idx, 38)
-
+            counts = {int(c["id"]): db.get_email_count_for_case(int(c["id"])) for c in cases}
         finally:
             db.close()
+        for k, label in self.case_metric_labels.items():
+            label.setText(str(stats.get(k, 0)))
+
+        self.cases_table.blockSignals(True)
+        self.cases_table.clearSelection()
+        self.cases_table.setRowCount(len(cases))
+        keep_row = -1
+        for row_idx, c in enumerate(cases):
+            cid = int(c["id"])
+            status = str(c.get("status") or "open")
+            priority = str(c.get("priority") or "medium")
+            id_item = self._cell(case_code(cid), "#00f0ff", mono=True)
+            id_item.setData(Qt.ItemDataRole.UserRole, c)
+            self.cases_table.setItem(row_idx, 0, id_item)
+            self.cases_table.setItem(row_idx, 1, self._cell(c["title"], "#f1f5f9", bold=True))
+            self.cases_table.setItem(row_idx, 2, self._cell(
+                STATUS_TEXT.get(status, status).upper(), STATUS_COLOR.get(status, "#94a3b8"), bold=True))
+            self.cases_table.setItem(row_idx, 3, self._cell(
+                priority.upper(), PRIORITY_COLOR.get(priority, "#eab308"), bold=True))
+            self.cases_table.setItem(row_idx, 4, self._cell(counts.get(cid, 0), "#38bdf8", mono=True))
+            self.cases_table.setItem(row_idx, 5, self._cell(local_time(c.get("created_at")), "#64748b"))
+            self.cases_table.setRowHeight(row_idx, 34)
+            if keep is not None and cid == int(keep):
+                keep_row = row_idx
+        if keep_row >= 0:
+            self.cases_table.selectRow(keep_row)
+        self.cases_table.blockSignals(False)
+
+        if keep_row >= 0:
+            self.show_case(int(cases[keep_row]["id"]))
+        else:
+            self._clear_case_panel()
+        self.load_scan_history()
 
     def on_case_table_selection_changed(self) -> None:
-        selected = self.cases_table.selectedItems()
-        if not selected:
+        model = self.cases_table.selectionModel()
+        rows = model.selectedRows() if model else []
+        if not rows:
             return
+        data = self.cases_table.item(rows[0].row(), 0).data(Qt.ItemDataRole.UserRole)
+        if data:
+            self.show_case(int(data["id"]))
 
-        row = selected[0].row()
-        case_data = self.cases_table.item(row, 0).data(Qt.ItemDataRole.UserRole)
-        if not case_data:
+    def on_case_context_menu(self, pos: QPoint) -> None:
+        item = self.cases_table.itemAt(pos)
+        if not item:
             return
+        self.cases_table.selectRow(item.row())
+        if not self._active_case:
+            return
+        menu = QMenu(self)
+        edit_act = menu.addAction("✏️ Edit / Update case...")
+        active = self._active_case.get("status") in ("open", "in_progress")
+        status_act = menu.addAction("🔒 Close case" if active else "🔓 Reopen case")
+        menu.addSeparator()
+        delete_act = menu.addAction("🗑 Delete case...")
+        action = menu.exec(self.cases_table.viewport().mapToGlobal(pos))
+        if action == edit_act:
+            self.handle_edit_case()
+        elif action == status_act:
+            self.handle_toggle_case_status()
+        elif action == delete_act:
+            self.handle_delete_case()
 
-        self._active_case = case_data
-        cid = case_data["id"]
-        status = case_data.get("status", "open")
+    # ---- cases: the selected case ------------------------------------------
+    def _clear_case_panel(self) -> None:
+        self._active_case = None
+        self._case_mails = []
+        self._case_mail_scores = {}
+        self.case_selected_title.setText("Select a case to see its mails and saved data")
+        self.case_info_label.setText("")
+        self.case_mails_table.setRowCount(0)
+        self.case_detail_tabs.setTabText(0, "Mails (0)")
+        self.case_saved_data.clear()
+        self.case_notes_editor.clear()
+        for b in (self.edit_case_btn, self.case_status_btn, self.delete_case_btn,
+                  self.save_notes_btn, self.remove_case_mail_btn):
+            b.setEnabled(False)
+        self._case_mail_placeholder("No case selected.")
 
-        self.case_selected_title.setText(f"Case #{cid}: {case_data['title']}")
-        self.case_desc_label.setText(case_data.get("description", "No description provided."))
-        self.case_notes_editor.setPlainText(case_data.get("notes", ""))
-        self.save_notes_btn.setEnabled(True)
-        self.delete_case_btn.setEnabled(True)
-        self.add_db_emails_btn.setEnabled(True)
+    def _case_mail_placeholder(self, text: str) -> None:
+        self._delete_layout(self.case_mail_body_layout)
+        self.case_mail_body_layout.addWidget(self._mail_label(text, "color: #64748b; font-size: 12px;"))
+        self.case_mail_body_layout.addStretch()
 
-        self.case_status_btn.setEnabled(True)
-        if status == "open":
-            self.case_status_btn.setText("🔒 Close Case")
-            self.case_status_btn.setStyleSheet("background: #1e2432; color: #10b981; border: 1px solid #10b981;")
-        else:
-            self.case_status_btn.setText("🔓 Reopen Case")
-            self.case_status_btn.setStyleSheet("background: #1e2432; color: #00f0ff; border: 1px solid #00f0ff;")
-
-        # Show linked email count and list
+    def show_case(self, case_id: int) -> None:
+        """Fill the right side with one case: details, its mails, saved data and notes."""
         db = self.get_db()
         try:
-            count = db.get_email_count_for_case(cid)
-            self.case_email_count_label.setText(f"📧 {count} email(s) linked")
-            linked_emails = db.get_emails_for_case(cid)
-            if linked_emails:
-                lines = [
-                    f"{e.get('subject', '(no subject)')[:55]}  [{e.get('from_addr', '')}]"
-                    for e in linked_emails[:10]
-                ]
-                if count > 10:
-                    lines.append(f"... and {count - 10} more")
-                self.case_emails_list.setPlainText("\n".join(lines))
-            else:
-                self.case_emails_list.clear()
+            case = db.get_case(case_id)
+            if case is None:
+                self._clear_case_panel()
+                return
+            mails = db.get_case_mails(case_id)
+            scores = score_emails(self.scorer, db, mails) if mails else {}
+            iocs = db.get_case_iocs(case_id)
         finally:
             db.close()
+        self._active_case = case
+        self._case_mails = mails
+        self._case_mail_scores = {int(eid): float(r.score) for eid, r in scores.items()}
+        status = str(case.get("status") or "open")
+        high = sum(1 for sc in self._case_mail_scores.values() if sc >= MAIL_HIGH_RISK_SCORE)
 
-    def handle_create_case(self) -> None:
+        self.case_selected_title.setText(f"{case_code(case_id)}  ·  {case['title']}")
+        self.case_info_label.setText(
+            f"Status: {STATUS_TEXT.get(status, status):<12} Priority: {str(case.get('priority', '')).upper()}\n"
+            f"Created At: {local_time(case.get('created_at'))}    "
+            f"Last updated: {local_time(case.get('updated_at'))}\n"
+            f"Mails: {len(mails)} ({high} high risk)    Indicators: {len(iocs)}\n"
+            f"Description: {case.get('description') or '-'}")
+
+        active = status in ("open", "in_progress")
+        self.case_status_btn.setText("🔒 Close Case" if active else "🔓 Reopen Case")
+        for b in (self.edit_case_btn, self.case_status_btn, self.delete_case_btn, self.save_notes_btn):
+            b.setEnabled(True)
+        self.case_notes_editor.setPlainText(case.get("notes") or "")
+        self.case_saved_data.setPlainText(self._case_saved_text(case, mails, iocs))
+
+        self.case_detail_tabs.setTabText(0, f"Mails ({len(mails)})")
+        self.case_mails_table.blockSignals(True)
+        self.case_mails_table.setRowCount(len(mails))
+        for r, m in enumerate(mails):
+            score = self._case_mail_scores.get(int(m["id"]), 0.0)
+            is_high = score >= MAIL_HIGH_RISK_SCORE
+            self.case_mails_table.setItem(r, 0, self._cell(m.get("subject") or m.get("filename") or "(no subject)"))
+            self.case_mails_table.setItem(r, 1, self._cell(m.get("from_addr") or "", "#94a3b8"))
+            self.case_mails_table.setItem(r, 2, self._cell(
+                f"{'HIGH' if is_high else 'LOW'} RISK {score:.0f}", "#ef4444" if is_high else "#10b981", bold=True))
+            self.case_mails_table.setItem(r, 3, self._cell(local_time(m.get("scanned_at")) or "-", "#64748b"))
+            self.case_mails_table.setItem(r, 4, self._cell(local_time(m.get("case_added_at")), "#64748b"))
+        self.case_mails_table.blockSignals(False)
+        self.remove_case_mail_btn.setEnabled(False)
+        if mails:
+            self.case_mails_table.selectRow(0)
+            self.on_case_mail_selected()
+        else:
+            self._case_mail_placeholder(
+                "No mail in this case yet. Open a mail on the Dashboard (click an indicator) and press "
+                "'Create case from this mail' or 'Add to existing case'.")
+
+    def _case_saved_text(self, case: dict[str, Any], mails: list[dict[str, Any]],
+                         iocs: list[dict[str, Any]]) -> str:
+        """Everything stored for a case, as plain text."""
+        status = str(case.get("status") or "open")
+        lines = [
+            f"Case ID:       {case_code(case['id'])}",
+            f"Case name:     {case['title']}",
+            f"Status:        {STATUS_TEXT.get(status, status)}",
+            f"Priority:      {case.get('priority', '')}",
+            f"Created At:    {local_time(case.get('created_at'))}",
+            f"Last updated:  {local_time(case.get('updated_at'))}",
+            f"Description:   {case.get('description') or '-'}",
+            "",
+            f"MAILS IN THIS CASE ({len(mails)})",
+        ]
+        for i, m in enumerate(mails, start=1):
+            score = self._case_mail_scores.get(int(m["id"]), 0.0)
+            risk = "HIGH RISK" if score >= MAIL_HIGH_RISK_SCORE else "LOW RISK"
+            lines += [
+                f"{i:>3}. [{risk} {score:.0f}/100] {m.get('subject') or '(no subject)'}",
+                f"     From: {m.get('from_addr') or '-'}",
+                f"     File: {m.get('filepath') or m.get('filename') or '-'}",
+                f"     Scanned: {local_time(m.get('scanned_at')) or 'unknown'}"
+                + (f" (scan #{m['scan_id']}, folder {m.get('scan_folder') or '-'})" if m.get("scan_id") else "")
+                + f"    Added to case: {local_time(m.get('case_added_at'))}",
+            ]
+        if not mails:
+            lines.append("  (none)")
+        lines += ["", f"INDICATORS FROM THESE MAILS ({len(iocs)})"]
+        for ioc in iocs[:500]:
+            lines.append(f"  {str(ioc['type']):<10} {ioc['value']}    (in {ioc['case_mails']} mail(s))")
+        if len(iocs) > 500:
+            lines.append(f"  ... and {len(iocs) - 500} more")
+        if not iocs:
+            lines.append("  (none)")
+        lines += ["", "ANALYST NOTES", case.get("notes") or "(none)"]
+        return "\n".join(lines)
+
+    def on_case_mail_selected(self) -> None:
+        model = self.case_mails_table.selectionModel()
+        rows = model.selectedRows() if model else []
+        if not rows or rows[0].row() >= len(self._case_mails):
+            self.remove_case_mail_btn.setEnabled(False)
+            return
+        self.remove_case_mail_btn.setEnabled(True)
+        self._render_mail(self._case_mails[rows[0].row()], layout=self.case_mail_body_layout,
+                          case_actions=False)
+        self.case_mail_body_layout.addStretch()
+
+    def handle_remove_case_mail(self) -> None:
+        """Unlink the selected mail from the case (the mail stays stored)."""
+        model = self.case_mails_table.selectionModel()
+        rows = model.selectedRows() if model else []
+        if not self._active_case or not rows:
+            return
+        mail = self._case_mails[rows[0].row()]
+        cid = int(self._active_case["id"])
+        db = self.get_db()
+        try:
+            db.remove_email_from_case(cid, int(mail["id"]))
+        finally:
+            db.close()
+        self._after_case_change(cid)
+        self.statusBar().showMessage(
+            f"Removed the mail from {case_code(cid)} (it is still stored).", 5000)
+
+    # ---- cases: create / update / delete -----------------------------------
+    def handle_create_case(self) -> int | None:
         dlg = CreateCaseDialog(self)
-        if dlg.exec() == QDialog.DialogCode.Accepted:
-            data = dlg.get_data()
-            db = self.get_db()
-            try:
-                cid = db.create_case(
-                    title=data["title"],
-                    description=data["description"],
-                    notes=data["notes"],
-                    priority=data["priority"],
-                )
-                self.statusBar().showMessage(f"✓ Case #{cid} created successfully.", 4000)
-                self.load_cases_data()
-            finally:
-                db.close()
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return None
+        cid = self._save_new_case(dlg.get_data())
+        self._after_case_change(cid)
+        self.statusBar().showMessage(f"✓ {case_code(cid)} created.", 4000)
+        return cid
+
+    def handle_edit_case(self) -> None:
+        """Update every field of the selected case (name, status, priority, description, notes)."""
+        if not self._active_case:
+            return
+        cid = int(self._active_case["id"])
+        dlg = CreateCaseDialog(self, case=self._active_case)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        data = dlg.get_data()
+        db = self.get_db()
+        try:
+            db.update_case(cid, title=data["title"], description=data["description"], notes=data["notes"],
+                           status=data["status"], priority=data["priority"])
+        finally:
+            db.close()
+        self._after_case_change(cid)
+        self.statusBar().showMessage(f"✓ {case_code(cid)} updated.", 4000)
 
     def handle_save_case_notes(self) -> None:
-        if not hasattr(self, "_active_case") or not self._active_case:
+        if not self._active_case:
             return
-
-        cid = self._active_case["id"]
-        notes = self.case_notes_editor.toPlainText()
+        cid = int(self._active_case["id"])
         db = self.get_db()
         try:
-            db.update_case_notes(cid, notes)
-            self._active_case["notes"] = notes
-            self.statusBar().showMessage(f"✓ Saved notes for Case #{cid}.", 3000)
+            db.update_case_notes(cid, self.case_notes_editor.toPlainText())
         finally:
             db.close()
+        self._after_case_change(cid)
+        self.statusBar().showMessage(f"✓ Saved notes for {case_code(cid)}.", 3000)
 
     def handle_toggle_case_status(self) -> None:
-        if not hasattr(self, "_active_case") or not self._active_case:
+        """Close an active case, or reopen a closed / archived one."""
+        if not self._active_case:
             return
-
-        cid = self._active_case["id"]
-        cur_status = self._active_case.get("status", "open")
-        new_status = "closed" if cur_status == "open" else "open"
-
+        cid = int(self._active_case["id"])
+        active = self._active_case.get("status") in ("open", "in_progress")
+        new_status = "closed" if active else "open"
         db = self.get_db()
         try:
             db.update_case_status(cid, new_status)
-            self._active_case["status"] = new_status
-            self.load_cases_data()
-            self.statusBar().showMessage(f"✓ Case #{cid} is now {new_status.upper()}.", 4000)
         finally:
             db.close()
+        self._after_case_change(cid)
+        self.statusBar().showMessage(f"✓ {case_code(cid)} is now {STATUS_TEXT[new_status].upper()}.", 4000)
 
     def handle_delete_case(self) -> None:
-        if not hasattr(self, "_active_case") or not self._active_case:
+        if not self._active_case:
             return
-
-        cid = self._active_case["id"]
+        cid = int(self._active_case["id"])
         confirm = QMessageBox.question(
-            self, "Confirm Delete", f"Are you sure you want to delete Case #{cid}?",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
+            self, "Delete Case",
+            f"Delete {case_code(cid)} '{self._active_case['title']}'?\n\n"
+            "The case, its notes and its mail links are removed. The mails themselves stay stored.\n"
+            "This cannot be undone.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
         )
-        if confirm == QMessageBox.StandardButton.Yes:
-            db = self.get_db()
-            try:
-                db.delete_case(cid)
-                self.statusBar().showMessage(f"Deleted Case #{cid}.", 4000)
-                self._active_case = None
-                self.case_selected_title.setText("Select a case to view or edit notes")
-                self.case_notes_editor.clear()
-                self.save_notes_btn.setEnabled(False)
-                self.delete_case_btn.setEnabled(False)
-                self.case_status_btn.setEnabled(False)
-                self.load_cases_data()
-            finally:
-                db.close()
+        if confirm != QMessageBox.StandardButton.Yes:
+            return
+        db = self.get_db()
+        try:
+            db.delete_case(cid)
+        finally:
+            db.close()
+        self._active_case = None
+        self._after_case_change(None)
+        self.statusBar().showMessage(f"Deleted {case_code(cid)}.", 4000)
+
+    # ---- scan history by date ----------------------------------------------
+    def _build_scan_history(self) -> QWidget:
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(10, 10, 10, 10)
+        lay.setSpacing(8)
+
+        top = QHBoxLayout()
+        lbl = QLabel("Scan date:")
+        lbl.setStyleSheet("color: #94a3b8; font-weight: 700;")
+        top.addWidget(lbl)
+        self.scan_date_combo = QComboBox()
+        self.scan_date_combo.setMinimumWidth(220)
+        self.scan_date_combo.currentIndexChanged.connect(lambda _i: self._fill_scan_table())
+        top.addWidget(self.scan_date_combo)
+        top.addStretch()
+        self.scan_show_btn = self._small_button("📊 Show this scan on Dashboard", "#00f0ff")
+        self.scan_show_btn.clicked.connect(self.handle_show_scan_on_dashboard)
+        self.scan_case_btn = self._small_button("📁 Add this scan's mails to a case", "#10b981")
+        self.scan_case_btn.clicked.connect(self.handle_add_selected_scan_to_case)
+        top.addWidget(self.scan_show_btn)
+        top.addWidget(self.scan_case_btn)
+        lay.addLayout(top)
+
+        split = QSplitter(Qt.Orientation.Vertical)
+        split.setChildrenCollapsible(False)
+        self.scans_table = self._data_table(
+            ["Scan", "Date", "Time", "Folder", "Files", "Mails", "New", "Already stored",
+             "Skipped", "Failed", "Result"], stretch=3)
+        self.scans_table.itemSelectionChanged.connect(self.on_scan_selected)
+        split.addWidget(self.scans_table)
+
+        bottom = QWidget()
+        b_lay = QVBoxLayout(bottom)
+        b_lay.setContentsMargins(0, 4, 0, 0)
+        self.scan_detail_label = self._mail_label("", "color: #cbd5e1; font-size: 12px;")
+        b_lay.addWidget(self.scan_detail_label)
+        self.scan_mails_table = self._data_table(["Subject", "From", "Mail Risk", "File"], stretch=0)
+        b_lay.addWidget(self.scan_mails_table)
+        split.addWidget(bottom)
+        split.setSizes([260, 320])
+        lay.addWidget(split, 1)
+        self._clear_scan_details()
+        return page
+
+    def load_scan_history(self) -> None:
+        """Fill the date picker and the scan list (newest first)."""
+        db = self.get_db()
+        try:
+            self._scan_loads = db.get_loads()
+        finally:
+            db.close()
+        per_day: dict[str, int] = {}
+        for load in self._scan_loads:
+            day = local_time(load.get("started_at"))[:10]
+            per_day[day] = per_day.get(day, 0) + 1
+        keep = self.scan_date_combo.currentData()
+        self.scan_date_combo.blockSignals(True)
+        self.scan_date_combo.clear()
+        self.scan_date_combo.addItem(f"All dates  ({len(self._scan_loads)} scans)", "")
+        for day, n in per_day.items():
+            self.scan_date_combo.addItem(f"{day}  ({n} scan{'s' if n != 1 else ''})", day)
+        self.scan_date_combo.setCurrentIndex(max(0, self.scan_date_combo.findData(keep or "")))
+        self.scan_date_combo.blockSignals(False)
+        self._fill_scan_table()
+
+    def _fill_scan_table(self) -> None:
+        day = self.scan_date_combo.currentData() or ""
+        rows = [ld for ld in self._scan_loads if not day or local_time(ld.get("started_at"))[:10] == day]
+        selected = self._selected_scan()
+        keep = int(selected["id"]) if selected else None
+        self.scans_table.blockSignals(True)
+        self.scans_table.clearSelection()
+        self.scans_table.setRowCount(len(rows))
+        keep_row = -1
+        for r, ld in enumerate(rows):
+            when = local_time(ld.get("started_at"))
+            result = "cancelled" if ld.get("cancelled") else "complete"
+            cells = [
+                self._cell(f"#{ld['id']}", "#00f0ff", mono=True),
+                self._cell(when[:10], "#e2e8f0", bold=True),
+                self._cell(when[11:], "#94a3b8"),
+                self._cell(ld.get("folder") or "-", "#cbd5e1"),
+                self._cell(ld.get("files_found", 0), mono=True),
+                self._cell(ld.get("email_count", 0), "#38bdf8", bold=True, mono=True),
+                self._cell(ld.get("emails_new", 0), mono=True),
+                self._cell(ld.get("emails_duplicate", 0), mono=True),
+                self._cell(ld.get("files_skipped", 0), "#f59e0b" if ld.get("files_skipped") else "#cbd5e1", mono=True),
+                self._cell(ld.get("files_failed", 0), "#ef4444" if ld.get("files_failed") else "#cbd5e1", mono=True),
+                self._cell(result, "#f59e0b" if ld.get("cancelled") else "#10b981"),
+            ]
+            cells[0].setData(Qt.ItemDataRole.UserRole, ld)
+            for c, cell in enumerate(cells):
+                self.scans_table.setItem(r, c, cell)
+            if keep is not None and int(ld["id"]) == keep:
+                keep_row = r
+        if keep_row >= 0:
+            self.scans_table.selectRow(keep_row)
+        self.scans_table.blockSignals(False)
+        if keep_row < 0:
+            self._clear_scan_details(
+                "No scan recorded yet. Use 'Select .eml Folder & Analyze' on the Dashboard."
+                if not self._scan_loads else "Click a scan to see its mails.")
+
+    def _selected_scan(self) -> dict[str, Any] | None:
+        model = self.scans_table.selectionModel()
+        rows = model.selectedRows() if model else []
+        if not rows:
+            return None
+        item = self.scans_table.item(rows[0].row(), 0)
+        return item.data(Qt.ItemDataRole.UserRole) if item else None
+
+    def _clear_scan_details(self, text: str = "Click a scan to see its mails.") -> None:
+        self.scan_detail_label.setText(text)
+        self.scan_mails_table.setRowCount(0)
+        self.scan_show_btn.setEnabled(False)
+        self.scan_case_btn.setEnabled(False)
+
+    def on_scan_selected(self) -> None:
+        load = self._selected_scan()
+        if not load:
+            self._clear_scan_details()
+            return
+        db = self.get_db()
+        try:
+            mails = db.get_load_emails(int(load["id"]))
+            scores = {int(e): float(r.score) for e, r in score_emails(self.scorer, db, mails).items()} if mails else {}
+        finally:
+            db.close()
+        mails.sort(key=lambda m: -scores.get(int(m["id"]), 0.0))
+        high = sum(1 for sc in scores.values() if sc >= MAIL_HIGH_RISK_SCORE)
+        self.scan_detail_label.setText(
+            f"Scan #{load['id']}  ·  {local_time(load.get('started_at'))}  ·  {load.get('folder') or '-'}\n"
+            f"{len(mails)} mail(s) in this scan: {load.get('emails_new', 0)} new, "
+            f"{load.get('emails_duplicate', 0)} already stored; {load.get('files_skipped', 0)} file(s) skipped, "
+            f"{load.get('files_failed', 0)} failed.   HIGH-RISK mails: {high}")
+        self.scan_mails_table.setRowCount(len(mails))
+        for r, m in enumerate(mails):
+            score = scores.get(int(m["id"]), 0.0)
+            is_high = score >= MAIL_HIGH_RISK_SCORE
+            self.scan_mails_table.setItem(r, 0, self._cell(m.get("subject") or "(no subject)"))
+            self.scan_mails_table.setItem(r, 1, self._cell(m.get("from_addr") or "", "#94a3b8"))
+            self.scan_mails_table.setItem(r, 2, self._cell(
+                f"{'HIGH' if is_high else 'LOW'} RISK {score:.0f}", "#ef4444" if is_high else "#10b981", bold=True))
+            self.scan_mails_table.setItem(r, 3, self._cell(m.get("filename") or "", "#64748b"))
+        self.scan_show_btn.setEnabled(True)
+        self.scan_case_btn.setEnabled(bool(mails))
+
+    def handle_show_scan_on_dashboard(self) -> None:
+        load = self._selected_scan()
+        if load:
+            self.show_load(int(load["id"]))
+            self.select_nav_button(0)
+
+    def handle_add_selected_scan_to_case(self) -> None:
+        load = self._selected_scan()
+        if load:
+            self._link_load_to_case(int(load["id"]))
 
     def handle_export_dialog(self) -> None:
         """Export case or full corpus to STIX 2.1, MISP, HTML, or PDF report."""

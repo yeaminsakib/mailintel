@@ -47,6 +47,17 @@ _DEFAULT_DB_PATH: Path = (
 )
 
 
+#: Allowed case states; "open" and "in_progress" count as active.
+CASE_STATUSES: tuple[str, ...] = ("open", "in_progress", "closed", "archived")
+#: Allowed case priorities.
+CASE_PRIORITIES: tuple[str, ...] = ("low", "medium", "high", "critical")
+
+
+def case_code(case_id: int) -> str:
+    """The Case ID shown to the analyst, e.g. ``CASE-0007``."""
+    return f"CASE-{int(case_id):04d}"
+
+
 def _now() -> str:
     """Return current UTC time as ISO-8601 string."""
     return datetime.now(timezone.utc).isoformat()
@@ -680,6 +691,35 @@ class Database:
         )
         self._auto_commit()
 
+    def update_case(
+        self,
+        case_id: int,
+        *,
+        title: str | None = None,
+        description: str | None = None,
+        notes: str | None = None,
+        status: str | None = None,
+        priority: str | None = None,
+    ) -> None:
+        """Change any of a case's editable fields (``None`` = keep the stored value)."""
+        if title is not None and not title.strip():
+            raise ValueError("a case needs a name")
+        if status is not None and status not in CASE_STATUSES:
+            raise ValueError(f"unknown case status {status!r}")
+        if priority is not None and priority not in CASE_PRIORITIES:
+            raise ValueError(f"unknown case priority {priority!r}")
+        fields = {"title": title.strip() if title is not None else None, "description": description,
+                  "notes": notes, "status": status, "priority": priority}
+        changes = {k: v for k, v in fields.items() if v is not None}
+        if not changes:
+            return
+        assignments = ", ".join(f"{column} = ?" for column in changes)
+        self._conn.execute(
+            f"UPDATE cases SET {assignments}, updated_at = ? WHERE id = ?",
+            (*changes.values(), _now(), case_id),
+        )
+        self._auto_commit()
+
     def update_case_notes(self, case_id: int, notes: str) -> None:
         """Append or replace analyst notes on a case."""
         self._conn.execute(
@@ -705,17 +745,17 @@ class Database:
         Returns
         -------
         dict
-            Keys: ``open``, ``closed``, ``archived``, ``high_priority``,
-            ``total``.
+            Keys: ``open`` (open or in progress = still active), ``closed``,
+            ``archived``, ``high_priority`` (high or critical), ``total``.
         """
         cur = self._conn.execute(
             """
             SELECT
                 COUNT(*)                                      AS total,
-                SUM(CASE WHEN status = 'open'     THEN 1 ELSE 0 END) AS open,
+                SUM(CASE WHEN status IN ('open', 'in_progress') THEN 1 ELSE 0 END) AS open,
                 SUM(CASE WHEN status = 'closed'   THEN 1 ELSE 0 END) AS closed,
                 SUM(CASE WHEN status = 'archived' THEN 1 ELSE 0 END) AS archived,
-                SUM(CASE WHEN priority = 'high'   THEN 1 ELSE 0 END) AS high_priority
+                SUM(CASE WHEN priority IN ('high', 'critical') THEN 1 ELSE 0 END) AS high_priority
             FROM cases
             """
         )
@@ -738,6 +778,60 @@ class Database:
             (case_id, email_id, _now()),
         )
         self._auto_commit()
+
+    def remove_email_from_case(self, case_id: int, email_id: int) -> None:
+        """Unlink one mail from a case (the mail itself stays stored)."""
+        self._conn.execute(
+            "DELETE FROM case_emails WHERE case_id = ? AND email_id = ?", (case_id, email_id))
+        self._auto_commit()
+
+    def get_case_mails(self, case_id: int) -> list[dict[str, Any]]:
+        """Mails of a case with when they were added and the first scan that loaded them.
+
+        Extra keys: ``case_added_at``, ``scan_id``, ``scanned_at``, ``scan_folder``
+        (the scan keys are ``None`` for mails stored before scans were recorded).
+        """
+        cur = self._conn.execute(
+            """
+            SELECT e.*, ce.added_at AS case_added_at,
+                   l.id AS scan_id, l.started_at AS scanned_at, l.folder AS scan_folder
+            FROM case_emails ce
+            JOIN emails e ON e.id = ce.email_id
+            LEFT JOIN loads l ON l.id = (
+                SELECT MIN(le.load_id) FROM load_emails le WHERE le.email_id = e.id)
+            WHERE ce.case_id = ?
+            ORDER BY ce.added_at DESC, e.id DESC
+            """,
+            (case_id,),
+        )
+        return [dict(r) for r in cur.fetchall()]
+
+    def get_case_iocs(self, case_id: int) -> list[dict[str, Any]]:
+        """Indicators found in the mails of a case; ``case_mails`` = in how many of them."""
+        cur = self._conn.execute(
+            """
+            SELECT i.*, COUNT(DISTINCT ei.email_id) AS case_mails
+            FROM iocs i
+            JOIN email_iocs ei ON ei.ioc_id = i.id
+            JOIN case_emails ce ON ce.email_id = ei.email_id
+            WHERE ce.case_id = ?
+            GROUP BY i.id
+            ORDER BY case_mails DESC, i.type, i.value
+            """,
+            (case_id,),
+        )
+        return [dict(r) for r in cur.fetchall()]
+
+    def get_cases_for_email(self, email_id: int) -> list[dict[str, Any]]:
+        """Cases that already contain a mail."""
+        cur = self._conn.execute(
+            """
+            SELECT c.* FROM cases c JOIN case_emails ce ON ce.case_id = c.id
+            WHERE ce.email_id = ? ORDER BY c.id
+            """,
+            (email_id,),
+        )
+        return [dict(r) for r in cur.fetchall()]
 
     def get_emails_for_case(self, case_id: int) -> list[dict[str, Any]]:
         """Return all emails linked to a specific case."""
@@ -921,7 +1015,8 @@ class Database:
         return cur.fetchone()[0]
 
     def delete_case(self, case_id: int) -> None:
-        """Delete an investigation case by id."""
+        """Delete an investigation case and its mail links (the mails stay stored)."""
+        self._conn.execute("DELETE FROM case_emails WHERE case_id = ?", (case_id,))
         self._conn.execute("DELETE FROM cases WHERE id = ?", (case_id,))
         self._auto_commit()
 
