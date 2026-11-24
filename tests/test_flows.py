@@ -325,3 +325,37 @@ def test_flow_page_loads_and_clicks_reach_qt(qtbot) -> None:
     with qtbot.waitSignal(page.nodeSelected, timeout=10_000) as blocker:
         page.runJavaScript(f"network.body.emitter.emit('selectNode', {{nodes:['{SENDER_PREFIX}10.0.9.1']}});")
     assert blocker.args == [SENDER_PREFIX + "10.0.9.1"]
+
+
+@pytest.mark.parametrize("width", [1100, 1380, 1920])
+def test_filter_bar_widgets_never_overlap(flow_db: Path, qtbot, width: int) -> None:
+    """Long sender / folder names must not push the boxes over the legend."""
+    from PyQt6.QtWidgets import QLabel, QWidget
+
+    window = DashboardWindow(db_path=flow_db)
+    qtbot.addWidget(window)
+    window.resize(width, 860)
+    window.show()
+    window.select_nav_button(2)
+    long_text = "very-long-sending-domain-name.example-mailer-infrastructure.org   (1234 mails → 567 recipients)"
+    bar = window.graph_view_combo.parentWidget()
+    for view in ("ip", "network"):
+        window.graph_view_combo.setCurrentIndex(window.graph_view_combo.findData(view))
+        for combo, data in ((window.graph_scan_combo, 999), (window.graph_focus_combo, "long.example.org"),
+                            (window.graph_campaign_combo, "c-long")):
+            combo.blockSignals(True)
+            combo.insertItem(0, long_text, data)
+            combo.setCurrentIndex(0)
+            combo.blockSignals(False)
+        bar.layout().activate()
+        qtbot.wait(50)
+        widgets = [w for w in bar.findChildren(QWidget) if w.parentWidget() is bar and w.isVisible()]
+        assert any(isinstance(w, QLabel) and w.text() == "Legend:" for w in widgets)
+        for a in widgets:
+            for b in widgets:
+                if a is not b:
+                    assert not a.geometry().intersects(b.geometry()), (width, view, a, b)
+        for w in widgets:
+            assert w.geometry().right() <= bar.width(), (width, view, w)
+            if isinstance(w, QLabel):
+                assert w.width() >= w.sizeHint().width(), (width, view, w.text())   # labels are not cut

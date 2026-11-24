@@ -2398,10 +2398,16 @@ class DashboardWindow(QMainWindow):
         # 2. Filter & Legend Bar
         filter_bar = QFrame()
         filter_bar.setObjectName("tableContainer")
-        filter_bar.setFixedHeight(50)
-        fb_layout = QHBoxLayout(filter_bar)
-        fb_layout.setContentsMargins(16, 8, 16, 8)
+        # row 1: View / Scan / Sender (or Campaign); row 2: legend - one row had no room for both
+        bar_rows = QVBoxLayout(filter_bar)
+        bar_rows.setContentsMargins(16, 8, 16, 6)
+        bar_rows.setSpacing(4)
+        fb_layout = QHBoxLayout()
         fb_layout.setSpacing(14)
+        bar_rows.addLayout(fb_layout)
+        legend_row = QHBoxLayout()
+        legend_row.setSpacing(14)
+        bar_rows.addLayout(legend_row)
 
         view_lbl = QLabel("View:")
         view_lbl.setStyleSheet("color: #cbd5e1; font-weight: 600; font-size: 12px;")
@@ -2411,19 +2417,17 @@ class DashboardWindow(QMainWindow):
         for label, key in GRAPH_VIEW_CHOICES:
             self.graph_view_combo.addItem(label, key)
         self.graph_view_combo.setFixedHeight(30)
-        self.graph_view_combo.setMinimumWidth(190)
         self.graph_view_combo.currentIndexChanged.connect(self.on_graph_view_changed)
-        fb_layout.addWidget(self.graph_view_combo)
+        fb_layout.addWidget(self.graph_view_combo, 2)
 
         scan_lbl = QLabel("Scan:")
         scan_lbl.setStyleSheet("color: #cbd5e1; font-weight: 600; font-size: 12px;")
         fb_layout.addWidget(scan_lbl)
         self.graph_scan_combo = QComboBox()
         self.graph_scan_combo.setFixedHeight(30)
-        self.graph_scan_combo.setMinimumWidth(300)
         self.graph_scan_combo.setToolTip("Which saved scan (folder load) to draw. The Sender list follows it.")
         self.graph_scan_combo.currentIndexChanged.connect(self.on_graph_scan_changed)
-        fb_layout.addWidget(self.graph_scan_combo)
+        fb_layout.addWidget(self.graph_scan_combo, 3)
         self._graph_newest_scan: int | None = None
 
         self.graph_focus_label = QLabel("Sender:")
@@ -2432,10 +2436,9 @@ class DashboardWindow(QMainWindow):
 
         self.graph_focus_combo = QComboBox()
         self.graph_focus_combo.setFixedHeight(30)
-        self.graph_focus_combo.setMinimumWidth(270)
         self.graph_focus_combo.setToolTip("Senders of the chosen scan, busiest first; the graph shows one")
         self.graph_focus_combo.currentIndexChanged.connect(self.on_graph_filter_changed)
-        fb_layout.addWidget(self.graph_focus_combo)
+        fb_layout.addWidget(self.graph_focus_combo, 3)
 
         camp_lbl = QLabel("Campaign:")
         camp_lbl.setStyleSheet("color: #cbd5e1; font-weight: 600; font-size: 12px;")
@@ -2445,14 +2448,23 @@ class DashboardWindow(QMainWindow):
         self.graph_campaign_combo = QComboBox()
         self.graph_campaign_combo.addItem("All Campaigns (Corpus Wide)", "all")
         self.graph_campaign_combo.setFixedHeight(30)
-        self.graph_campaign_combo.setMinimumWidth(220)
         self.graph_campaign_combo.currentIndexChanged.connect(self.on_graph_filter_changed)
-        fb_layout.addWidget(self.graph_campaign_combo)
+        fb_layout.addWidget(self.graph_campaign_combo, 3)
 
-        fb_layout.addSpacing(16)
+        # Combos shrink to the room there is (a long sender / folder name must not push them
+        # over the legend); the full text is in the drop-down list and the tooltip.
+        for combo, chars in ((self.graph_view_combo, 16), (self.graph_scan_combo, 14),
+                             (self.graph_focus_combo, 14), (self.graph_campaign_combo, 14)):
+            combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+            combo.setMinimumContentsLength(chars)
+            combo.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+            combo.view().setMinimumWidth(420)
+            combo.currentIndexChanged.connect(
+                lambda _i, c=combo: c.setToolTip(c.currentText() or c.toolTip()))
+
         legend_lbl = QLabel("Legend:")
         legend_lbl.setStyleSheet("color: #64748b; font-size: 11px; font-weight: 700;")
-        fb_layout.addWidget(legend_lbl)
+        legend_row.addWidget(legend_lbl)
 
         legends = [
             ("Email", ENTITY_COLORS["email"]),
@@ -2466,7 +2478,7 @@ class DashboardWindow(QMainWindow):
         for name, col in legends:
             dot = QLabel(f"● {name}")
             dot.setStyleSheet(f"color: {col}; font-size: 11px; font-weight: 700; margin-right: 4px;")
-            fb_layout.addWidget(dot)
+            legend_row.addWidget(dot)
             self._graph_network_legend.append(dot)
 
         self.graph_flow_sender_legend = QLabel("● Sending IP")
@@ -2477,10 +2489,13 @@ class DashboardWindow(QMainWindow):
             f"color: {FLOW_COLORS['recipient']}; font-size: 11px; font-weight: 700; margin-right: 4px;")
         self._graph_flow_legend: list[QLabel] = [self.graph_flow_sender_legend, flow_recipient_legend]
         for dot in self._graph_flow_legend:
-            fb_layout.addWidget(dot)
+            legend_row.addWidget(dot)
+        legend_row.addStretch()
         self.graph_legend_label = legend_lbl
+        for label in (view_lbl, scan_lbl, self.graph_focus_label, camp_lbl, legend_lbl,
+                      *self._graph_network_legend, *self._graph_flow_legend):
+            label.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Preferred)
 
-        fb_layout.addStretch()
         layout.addWidget(filter_bar)
 
         # 3. Main Splitter: Pyvis Graph (Left) & Node Details Drawer (Right)
