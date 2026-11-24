@@ -107,10 +107,6 @@ class FlowSummary:
     mails_total: int
     mails_without_sender: int
 
-    def top(self, n: int) -> list[SenderFlow]:
-        """The *n* busiest senders (all of them when ``n <= 0``)."""
-        return self.senders[:n] if n > 0 else list(self.senders)
-
     def sender(self, key: str) -> SenderFlow | None:
         return next((s for s in self.senders if s.key == key), None)
 
@@ -230,32 +226,18 @@ def _box(color: str) -> dict[str, Any]:
     }
 
 
-def build_flow_graph(
-    summary: FlowSummary,
-    *,
-    top_n: int = 20,
-    focus: str | None = None,
-    max_recipients: int = 6,
-    max_recipients_focus: int = 40,
-) -> FlowGraph:
-    """Senders (left) -> recipients (right); each recipient box shows its number of mails.
+def build_flow_graph(summary: FlowSummary, sender: str, *, max_recipients: int = 40) -> FlowGraph:
+    """One sender (left) -> its recipients (right); each recipient box shows its number of mails.
 
-    * ``focus`` shows one sender only, with up to ``max_recipients_focus`` recipients.
-    * Otherwise the ``top_n`` busiest senders are shown with up to ``max_recipients``
-      recipients each; the rest of a sender's recipients are folded into one
-      "+N more" box so the picture stays readable.
-    * Every sender gets its own fan of recipient boxes (no lines crossing between
-      senders).  Which senders mailed one address is shown when it is clicked.
+    * Up to ``max_recipients`` recipients get their own box; the rest are folded
+      into one "+N more" box so the picture stays readable (the full list is in
+      the details panel when the sender is clicked).
     * Arrow thickness grows with the number of mails; the count itself is written in
       the recipient box (labels on crowded arrows were hard to match to an arrow).
+    * An unknown *sender* gives an empty graph.
     """
-    if focus is not None:
-        chosen = summary.sender(focus)
-        senders = [chosen] if chosen else []
-        cap = max_recipients_focus
-    else:
-        senders = summary.top(top_n)
-        cap = max_recipients
+    chosen = summary.sender(sender)
+    senders = [chosen] if chosen else []
 
     sender_color = COLORS.get(summary.mode, COLORS["ip"])
     what = "IP" if summary.mode == "ip" else "domain"
@@ -281,7 +263,7 @@ def build_flow_graph(
             "borderWidth": 3, "font": {"color": "#f8fafc", "size": 15, "face": "Consolas, monospace"},
         })
         ranked = flow.ranked_recipients()
-        shown, rest = ranked[:cap], ranked[cap:]
+        shown, rest = ranked[:max_recipients], ranked[max_recipients:]
         for address, count in shown:
             rid = recipient_node_id(flow.key, address)
             nodes.append({

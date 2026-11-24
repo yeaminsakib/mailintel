@@ -87,10 +87,9 @@ class TestBuildFlows:
         assert s.senders_for_recipient("nobody@x.com") == []
         assert [m.id for m in first.mails] == [1, 2, 3]
 
-    def test_ties_sorted_by_name_and_top(self) -> None:
+    def test_ties_sorted_by_name(self) -> None:
         s = build_flows([_row(1, ip="9.9.9.9", to="a@x.com"), _row(2, ip="1.1.1.1", to="a@x.com")], "ip")
         assert [f.key for f in s.senders] == ["1.1.1.1", "9.9.9.9"]
-        assert len(s.top(1)) == 1 and len(s.top(0)) == 2
 
     def test_domain_mode(self) -> None:
         rows = [_row(1, frm="x@evil.org", to="a@x.com"), _row(2, frm="y@EVIL.org", to="b@x.com")]
@@ -113,25 +112,22 @@ def _big_summary():
 
 
 class TestFlowGraph:
-    def test_overview_top_n_and_recipient_cap(self) -> None:
-        g = build_flow_graph(_big_summary(), top_n=3, max_recipients=4)
-        assert [s.key for s in g.senders] == ["10.0.9.1", "10.0.8.1", "10.0.7.1"]
+    def test_recipient_cap_folds_the_rest(self) -> None:
+        g = build_flow_graph(_big_summary(), "10.0.9.1", max_recipients=4)
+        assert [s.key for s in g.senders] == ["10.0.9.1"]
         more = [n for n in g.nodes if n["id"].startswith(MORE_PREFIX)]
-        assert len(more) == 3
+        assert len(more) == 1
         assert more[0]["label"].startswith("+15 more recipients")          # 19 recipients - 4 shown
         dashed = [e for e in g.edges if e["to"].startswith(MORE_PREFIX)]
         assert all(e["dashes"] for e in dashed) and dashed[0]["mails"] == 15
+        assert g.recipient_count == 4
 
-    def test_each_sender_gets_its_own_recipient_boxes(self) -> None:
-        """No lines crossing between senders: a shared address appears under each sender."""
-        g = build_flow_graph(_big_summary(), top_n=3, max_recipients=4)
-        user0 = [n for n in g.nodes if n["id"].endswith("user0@corp.com")]
-        assert len(user0) == 3
-        for node in user0:
-            sender, address = parse_recipient_node_id(node["id"])
-            assert address == "user0@corp.com" and node["label"] == "user0@corp.com\n1 mail"
-            assert [e["from"] for e in g.edges if e["to"] == node["id"]] == [SENDER_PREFIX + sender]
-        assert g.recipient_count == 4                     # different addresses, not boxes
+    def test_recipient_node_belongs_to_its_sender(self) -> None:
+        g = build_flow_graph(_big_summary(), "10.0.8.1", max_recipients=4)
+        (user0,) = [n for n in g.nodes if n["id"].endswith("user0@corp.com")]
+        sender, address = parse_recipient_node_id(user0["id"])
+        assert (sender, address) == ("10.0.8.1", "user0@corp.com") and user0["label"] == "user0@corp.com\n1 mail"
+        assert [e["from"] for e in g.edges if e["to"] == user0["id"]] == [SENDER_PREFIX + sender]
 
     def test_node_id_round_trip_and_control_characters(self) -> None:
         nid = recipient_node_id("198.51.100.7", "a@x.com")
@@ -140,7 +136,7 @@ class TestFlowGraph:
 
     def test_recipient_box_shows_mail_count_and_arrow_width_grows(self) -> None:
         rows = [_row(i, ip="1.1.1.1", to="a@x.com") for i in range(1, 6)] + [_row(9, ip="1.1.1.1", to="b@x.com")]
-        g = build_flow_graph(build_flows(rows, "ip"))
+        g = build_flow_graph(build_flows(rows, "ip"), "1.1.1.1")
         a_id, b_id = recipient_node_id("1.1.1.1", "a@x.com"), recipient_node_id("1.1.1.1", "b@x.com")
         labels = {n["id"]: n["label"] for n in g.nodes}
         assert labels[a_id] == "a@x.com\n5 mails" and labels[b_id] == "b@x.com\n1 mail"
@@ -152,27 +148,26 @@ class TestFlowGraph:
         sender = next(n for n in g.nodes if n["id"] == SENDER_PREFIX + "1.1.1.1")
         assert sender["label"] == "1.1.1.1\n6 mails → 2 recipients"
 
-    def test_focus_shows_one_sender_with_more_recipients(self) -> None:
-        g = build_flow_graph(_big_summary(), focus="10.0.9.1", max_recipients=4)
-        assert [s.key for s in g.senders] == ["10.0.9.1"]
-        assert g.recipient_count == 19                                     # focus cap is higher (40)
+    def test_default_cap_shows_all_recipients_of_a_normal_sender(self) -> None:
+        g = build_flow_graph(_big_summary(), "10.0.9.1")
+        assert g.recipient_count == 19                                     # default cap is 40
         assert not any(n["id"].startswith(MORE_PREFIX) for n in g.nodes)
-        assert build_flow_graph(_big_summary(), focus="not-there").nodes == []
+        assert build_flow_graph(_big_summary(), "not-there").nodes == []
 
     def test_levels_put_senders_left_and_recipients_right(self) -> None:
-        g = build_flow_graph(_big_summary(), top_n=2)
+        g = build_flow_graph(_big_summary(), "10.0.9.1", max_recipients=4)
         for n in g.nodes:
             assert n["level"] == (0 if n["id"].startswith(SENDER_PREFIX) else 1)
 
     def test_mail_supplied_text_is_escaped_in_tooltips(self) -> None:
         payload = '"<img src=x onerror=alert(1)>"@evil.com'
-        g = build_flow_graph(build_flows([_row(1, ip="1.1.1.1", to=payload)], "ip"))
+        g = build_flow_graph(build_flows([_row(1, ip="1.1.1.1", to=payload)], "ip"), "1.1.1.1")
         html = g.to_html()
         assert "<img src=x" not in html
         assert all("<img" not in n["title"] for n in g.nodes)
 
     def test_html_has_readable_zoom_and_left_to_right_layout(self) -> None:
-        html = build_flow_graph(_big_summary()).to_html()
+        html = build_flow_graph(_big_summary(), "10.0.9.1").to_html()
         assert "window.mailintelFit" in html and '"direction": "LR"' in html
         assert "mailintel://node/" in html                                 # click bridge from finalize_vis_html
 
@@ -223,10 +218,13 @@ class TestGraphPage:
     def test_default_view_is_ip_to_recipients(self, flow_db: Path, qtbot) -> None:
         window = self._open(flow_db, qtbot)
         assert window.graph_view_combo.currentData() == "ip"
-        assert "Top 2 of 2 sending IPs" in window.graph_stats_label.text()
+        assert not hasattr(window, "graph_limit_combo")                       # no "Top N" any more
         assert not window.graph_focus_combo.isHidden() and window.graph_campaign_combo.isHidden()
         items = [window.graph_focus_combo.itemText(i) for i in range(window.graph_focus_combo.count())]
-        assert items[1].startswith("198.51.100.7") and "3 mails → 3 recipients" in items[1]
+        assert len(items) == 2                                                # every sender, busiest first
+        assert items[0].startswith("198.51.100.7") and "3 mails → 3 recipients" in items[0]
+        text = window.graph_stats_label.text()                                # the busiest is drawn
+        assert text.startswith("198.51.100.7: 3 mails → 3 recipients") and "2 sending IPs" in text
 
     def test_clicking_a_sender_lists_recipients_with_counts_and_its_mails(self, flow_db: Path, qtbot) -> None:
         window = self._open(flow_db, qtbot)
@@ -250,16 +248,46 @@ class TestGraphPage:
         window = self._open(flow_db, qtbot)
         window.graph_view_combo.setCurrentIndex(window.graph_view_combo.findData("domain"))
         assert "sending domain" in window.graph_title_label.text()
-        assert window.graph_focus_combo.findData("spam-a.org") > 0
+        assert window.graph_focus_combo.findData("spam-a.org") == 0
         window.on_graph_node_clicked(SENDER_PREFIX + "spam-a.org")
         assert _rows(_drawer_tables(window)[0])[0] == ("alice@corp.com", "2")
 
-    def test_limit_selector_redraws(self, flow_db: Path, qtbot) -> None:
+    def test_scan_selector_limits_senders_to_that_scan(self, flow_db: Path, qtbot) -> None:
+        db = Database(flow_db)
+        ids = {e["subject"]: e["id"] for e in db.get_all_emails()}
+        first = db.create_load("C:/mail/monday", started_at="2026-11-23T09:00:00+00:00", emails_new=3)
+        db.add_emails_to_load(first, [ids["Win now"], ids["Win again"], ids["Invoice"]])
+        second = db.create_load("C:/mail/tuesday", started_at="2026-11-24T09:00:00+00:00", emails_new=1)
+        db.add_emails_to_load(second, [ids["Hello"]])
+        db.close()
         window = self._open(flow_db, qtbot)
-        window.graph_limit_combo.setCurrentIndex(window.graph_limit_combo.findData(10))
-        assert "of 2 sending IPs" in window.graph_stats_label.text()
-        assert [window.graph_limit_combo.itemData(i) for i in range(window.graph_limit_combo.count())] == \
-            [10, 20, 30, 50, 100]
+
+        scans = [window.graph_scan_combo.itemData(i) for i in range(window.graph_scan_combo.count())]
+        assert scans == [second, first, 0]                                    # newest first, then all
+        assert "tuesday" in window.graph_scan_combo.itemText(0) and "(1 mails)" in window.graph_scan_combo.itemText(0)
+        assert window.graph_scan_combo.currentData() == second               # newest scan is shown
+        senders = [window.graph_focus_combo.itemData(i) for i in range(window.graph_focus_combo.count())]
+        assert senders == ["203.0.113.9"]
+
+        window.graph_scan_combo.setCurrentIndex(window.graph_scan_combo.findData(first))
+        senders = [window.graph_focus_combo.itemData(i) for i in range(window.graph_focus_combo.count())]
+        assert senders == ["198.51.100.7"]
+        assert f"scan #{first}" in window.graph_stats_label.text()
+        window.load_graph_data()                                              # refresh keeps the choice
+        assert window.graph_scan_combo.currentData() == first
+
+        window.graph_scan_combo.setCurrentIndex(window.graph_scan_combo.findData(0))
+        assert window.graph_focus_combo.count() == 2 and "whole database" in window.graph_stats_label.text()
+
+    def test_a_new_scan_is_selected_when_it_appears(self, flow_db: Path, qtbot) -> None:
+        window = self._open(flow_db, qtbot)
+        assert window.graph_scan_combo.currentData() == 0                     # no scans recorded yet
+        db = Database(flow_db)
+        load = db.create_load("C:/mail/new", started_at="2026-11-24T10:00:00+00:00")
+        db.add_emails_to_load(load, [db.get_all_emails()[0]["id"]])
+        db.close()
+        window.load_graph_data()
+        assert window.graph_scan_combo.currentData() == load
 
     def test_old_network_view_still_available(self, flow_db: Path, qtbot) -> None:
         window = self._open(flow_db, qtbot)
@@ -279,7 +307,7 @@ class TestGraphPage:
 # ---------------------------------------------------------------------------
 
 def test_flow_page_loads_and_clicks_reach_qt(qtbot) -> None:
-    html = build_flow_graph(_big_summary(), focus="10.0.9.1").to_html()
+    html = build_flow_graph(_big_summary(), "10.0.9.1").to_html()
     view = QWebEngineView()
     page = GraphPage(view)
     view.setPage(page)

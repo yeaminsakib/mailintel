@@ -117,8 +117,15 @@ MAIL_VIEW_HINT = (
     "Received chain, why it scored as it did, its indicators, attachments and body text."
 )
 
-#: Mails read for the Graph page's mail-flow views (the most recent ones).
+#: Mails read for the Graph page's mail-flow views when "All scans" is chosen (the most recent ones).
 FLOW_MAX_EMAILS: int = 5000
+
+#: The old entity-network view stays small enough to read: newest mails and entities kept.
+NETWORK_MAX_EMAILS: int = 200
+NETWORK_MAX_NODES: int = 150
+
+#: Graph "Scan" box value meaning every stored mail (load ids start at 1).
+ALL_SCANS: int = 0
 
 #: Graph page views: (label, key).  "network" is the original entity graph.
 GRAPH_VIEW_CHOICES: list[tuple[str, str]] = [
@@ -2408,15 +2415,25 @@ class DashboardWindow(QMainWindow):
         self.graph_view_combo.currentIndexChanged.connect(self.on_graph_view_changed)
         fb_layout.addWidget(self.graph_view_combo)
 
+        scan_lbl = QLabel("Scan:")
+        scan_lbl.setStyleSheet("color: #cbd5e1; font-weight: 600; font-size: 12px;")
+        fb_layout.addWidget(scan_lbl)
+        self.graph_scan_combo = QComboBox()
+        self.graph_scan_combo.setFixedHeight(30)
+        self.graph_scan_combo.setMinimumWidth(300)
+        self.graph_scan_combo.setToolTip("Which saved scan (folder load) to draw. The Sender list follows it.")
+        self.graph_scan_combo.currentIndexChanged.connect(self.on_graph_scan_changed)
+        fb_layout.addWidget(self.graph_scan_combo)
+        self._graph_newest_scan: int | None = None
+
         self.graph_focus_label = QLabel("Sender:")
         self.graph_focus_label.setStyleSheet("color: #cbd5e1; font-weight: 600; font-size: 12px;")
         fb_layout.addWidget(self.graph_focus_label)
 
         self.graph_focus_combo = QComboBox()
-        self.graph_focus_combo.addItem("All senders", None)
         self.graph_focus_combo.setFixedHeight(30)
         self.graph_focus_combo.setMinimumWidth(270)
-        self.graph_focus_combo.setToolTip("Pick one IP / domain to see only its recipients")
+        self.graph_focus_combo.setToolTip("Senders of the chosen scan, busiest first; the graph shows one")
         self.graph_focus_combo.currentIndexChanged.connect(self.on_graph_filter_changed)
         fb_layout.addWidget(self.graph_focus_combo)
 
@@ -2431,19 +2448,6 @@ class DashboardWindow(QMainWindow):
         self.graph_campaign_combo.setMinimumWidth(220)
         self.graph_campaign_combo.currentIndexChanged.connect(self.on_graph_filter_changed)
         fb_layout.addWidget(self.graph_campaign_combo)
-
-        limit_lbl = QLabel("Show:")
-        limit_lbl.setStyleSheet("color: #cbd5e1; font-weight: 600; font-size: 12px;")
-        fb_layout.addWidget(limit_lbl)
-
-        # Top N senders in the mail-flow views; top N entities in the old network view
-        self.graph_limit_combo = QComboBox()
-        for n in (10, 20, 30, 50, 100):
-            self.graph_limit_combo.addItem(f"Top {n}", n)
-        self.graph_limit_combo.setCurrentIndex(1)
-        self.graph_limit_combo.setFixedHeight(30)
-        self.graph_limit_combo.currentIndexChanged.connect(self.on_graph_filter_changed)
-        fb_layout.addWidget(self.graph_limit_combo)
 
         fb_layout.addSpacing(16)
         legend_lbl = QLabel("Legend:")
@@ -2638,37 +2642,83 @@ class DashboardWindow(QMainWindow):
         """Load the data of the selected Graph view and draw it."""
         mode = self._graph_mode()
         self._apply_graph_view_controls(mode)
+        self._fill_graph_scan_combo()
         if mode == "network":
             self._load_network_graph()
             return
 
         db = self.get_db()
         try:
-            emails = db.search_emails(limit=FLOW_MAX_EMAILS)
-            if not emails:
-                self._flow_summary = None
-                self.graph_stats_label.setText("No emails ingested in database yet.")
-                return
-            self._flow_summary = build_flows(emails, mode)
-            self._flow_mails_stored = db.get_email_count()
+            emails = self._graph_emails(db, FLOW_MAX_EMAILS)
+            stored = db.get_email_count() if self._graph_scan() == ALL_SCANS else len(emails)
         finally:
             db.close()
+        if not emails:
+            self._flow_summary = None
+            self._fill_graph_focus_combo()
+            self.graph_stats_label.setText(
+                "No emails ingested in database yet." if self._graph_scan() == ALL_SCANS
+                else "This scan has no stored mails.")
+            return
+        self._flow_summary = build_flows(emails, mode)
+        self._flow_mails_stored = stored
         self._fill_graph_focus_combo()
         self._render_active_graph()
 
+    def _graph_scan(self) -> int:
+        """Load id chosen in the "Scan" box (``ALL_SCANS`` = every stored mail)."""
+        return int(self.graph_scan_combo.currentData() or ALL_SCANS)
+
+    def _graph_emails(self, db: Database, limit: int) -> list[dict[str, Any]]:
+        """Mails of the chosen scan, or the *limit* newest stored mails for "All scans"."""
+        scan = self._graph_scan()
+        return db.get_load_emails(scan) if scan != ALL_SCANS else db.search_emails(limit=limit)
+
+    def _fill_graph_scan_combo(self) -> None:
+        """Every saved scan, newest first, then "All scans". A new scan is selected when it appears."""
+        db = self.get_db()
+        try:
+            loads = db.get_loads()
+        finally:
+            db.close()
+        newest = int(loads[0]["id"]) if loads else None
+        previous = self.graph_scan_combo.currentData()
+        if newest != self._graph_newest_scan or previous is None:
+            wanted = newest if newest is not None else ALL_SCANS
+        else:
+            wanted = int(previous)
+        self._graph_newest_scan = newest
+
+        self.graph_scan_combo.blockSignals(True)
+        self.graph_scan_combo.clear()
+        for ld in loads:
+            folder = str(ld.get("folder") or "")
+            self.graph_scan_combo.addItem(
+                f"#{ld['id']}   {local_time(ld.get('started_at'))}   {Path(folder).name or folder or '-'}"
+                f"   ({ld.get('email_count', 0)} mails)", int(ld["id"]))
+            self.graph_scan_combo.setItemData(self.graph_scan_combo.count() - 1, folder,
+                                              Qt.ItemDataRole.ToolTipRole)
+        self.graph_scan_combo.addItem("All scans (whole database)", ALL_SCANS)
+        self.graph_scan_combo.setCurrentIndex(max(0, self.graph_scan_combo.findData(wanted)))
+        self.graph_scan_combo.blockSignals(False)
+
+    def on_graph_scan_changed(self) -> None:
+        """A different scan: rebuild the Sender list and the graph from its mails."""
+        self.load_graph_data()
+
     def _fill_graph_focus_combo(self) -> None:
-        """List the busiest senders in the "Sender" box (keeps the current choice if possible)."""
+        """Every sender of the chosen mails, busiest first (keeps the current choice if possible)."""
         summary = self._flow_summary
         previous = self.graph_focus_combo.currentData()
         self.graph_focus_combo.blockSignals(True)
         self.graph_focus_combo.clear()
-        what = "IPs" if summary is not None and summary.mode == "ip" else "domains"
-        self.graph_focus_combo.addItem(f"All sending {what} (top N)", None)
         if summary is not None:
-            for flow in summary.top(300):
+            for flow in summary.senders:
                 self.graph_focus_combo.addItem(
                     f"{flow.key}   ({flow.mail_count} mails → {flow.recipient_count} recipients)", flow.key)
-        index = self.graph_focus_combo.findData(previous) if previous else 0
+        if self.graph_focus_combo.count() == 0:
+            self.graph_focus_combo.addItem("(no sender found)", None)
+        index = self.graph_focus_combo.findData(previous) if previous else -1
         self.graph_focus_combo.setCurrentIndex(max(0, index))
         self.graph_focus_combo.blockSignals(False)
 
@@ -2676,7 +2726,7 @@ class DashboardWindow(QMainWindow):
         """Fetch ingested email and IOC data from SQLite, cluster into campaigns, and render graph."""
         db = self.get_db()
         try:
-            emails = db.get_recent_emails(limit=200)
+            emails = self._graph_emails(db, NETWORK_MAX_EMAILS)[-NETWORK_MAX_EMAILS:]
             if not emails:
                 self.graph_stats_label.setText("No emails ingested in database yet.")
                 return
@@ -2714,7 +2764,7 @@ class DashboardWindow(QMainWindow):
             return
 
         camp_filter = self.graph_campaign_combo.currentData() or "all"
-        max_nodes = int(self.graph_limit_combo.currentData() or 150)
+        max_nodes = NETWORK_MAX_NODES
 
         if camp_filter != "all":
             selected_camp = next((c for c in self._current_campaigns if c.campaign_id == camp_filter), None)
@@ -2754,23 +2804,19 @@ class DashboardWindow(QMainWindow):
         self._show_graph_html(self.graph_builder.generate_html())
 
     def _render_flow_graph(self) -> None:
-        """Senders (left) → recipients (right), arrow label = number of mails."""
+        """The chosen sender (left) → its recipients (right), box label = number of mails."""
         summary = self._flow_summary
         if summary is None:
             return
-        focus = self.graph_focus_combo.currentData()
-        top_n = int(self.graph_limit_combo.currentData() or 20)
-        graph = build_flow_graph(summary, top_n=top_n, focus=focus)
+        focus = self.graph_focus_combo.currentData() or ""
+        graph = build_flow_graph(summary, focus)
         what = "sending IP" if summary.mode == "ip" else "From domain"
+        scope = "the whole database" if self._graph_scan() == ALL_SCANS else f"scan #{self._graph_scan()}"
 
-        if focus:
-            flow = summary.sender(focus)
-            text = (f"{focus}: {flow.mail_count} mails → {flow.recipient_count} recipients"
-                    if flow else f"{focus}: no mails")
-        else:
-            mails = sum(f.mail_count for f in graph.senders)
-            text = (f"Top {len(graph.senders)} of {len(summary.senders)} {what}s • "
-                    f"{mails:,} mails • {graph.recipient_count} recipients shown")
+        flow = summary.sender(focus) if focus else None
+        text = (f"{focus}: {flow.mail_count} mails → {flow.recipient_count} recipients"
+                if flow else f"No {what} found")
+        text += f"   |   {len(summary.senders)} {what}s in {scope}"
         text += f"   |   {summary.mails_without_sender:,} of {summary.mails_total:,} mails have no {what}"
         if self._flow_mails_stored > summary.mails_total:
             text += f" (latest {summary.mails_total:,} of {self._flow_mails_stored:,} stored mails)"
@@ -3111,11 +3157,6 @@ class DashboardWindow(QMainWindow):
         buttons.addWidget(copy_btn)
         buttons.addWidget(defang_btn)
         self.graph_drawer_vbox.addLayout(buttons)
-        if self.graph_focus_combo.currentData() != flow.key:
-            only_btn = QPushButton(f"🔍 Show only this {what} and its recipients")
-            only_btn.clicked.connect(
-                lambda: self.graph_focus_combo.setCurrentIndex(max(0, self.graph_focus_combo.findData(flow.key))))
-            self.graph_drawer_vbox.addWidget(only_btn)
 
         self.graph_drawer_vbox.addWidget(self._flow_heading("RECIPIENTS (most mails first)"))
         self.graph_drawer_vbox.addWidget(self._flow_table(
@@ -3136,7 +3177,7 @@ class DashboardWindow(QMainWindow):
         self.graph_drawer_vbox.addStretch()
 
     def on_graph_filter_changed(self) -> None:
-        """Re-render graph when campaign or entity limit filter changes."""
+        """Re-render the graph when the sender or campaign choice changes."""
         self._render_active_graph()
 
     # =========================================================================
