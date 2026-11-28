@@ -29,10 +29,8 @@ RUN pip install --no-cache-dir --upgrade pip setuptools wheel && \
     networkx \
     scikit-learn \
     pyvis \
-    stix2 \
     typer \
-    rich \
-    reportlab
+    rich
 
 # Copy application source code
 COPY core/ ./core/

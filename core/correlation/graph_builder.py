@@ -113,7 +113,7 @@ class ThreatGraphBuilder:
         Parameters
         ----------
         emails : list[dict[str, Any]]
-            Email records from the database.
+            Mail records of the scan.
         email_iocs_map : dict[int, list[dict[str, Any]]]
             Mapping of email ID to its linked IOC rows.
         campaigns : list[Campaign] | None
@@ -122,7 +122,7 @@ class ThreatGraphBuilder:
             Maximum number of entities to include in the visual graph to preserve
             browser rendering fluidity and responsive interactions.
         email_attachments_map : dict[int, list[dict[str, Any]]] | None
-            Stored attachment rows per email id (``Database.get_attachments_for_emails``).
+            Attachment rows per mail id (``ScanSession.attachments_by_mail``).
             Lets the email score include dangerous / macro-enabled attachments.
 
         Returns

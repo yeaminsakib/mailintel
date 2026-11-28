@@ -5,12 +5,11 @@ Initializes PyQt6 QApplication, applies a global Threat Intelligence dark theme 
 and launches the main dashboard window.
 
 All scanning runs on a background QThread (ScanWorker) so the UI never blocks.
-The database is the source of truth: after a scan completes the table and KPIs
-are refreshed from SQLite, not from in-memory dicts.
+Nothing is stored on disk: the finished scan is handed to the window as an
+in-memory session and is gone when the app closes.
 """
 
 import sys
-from pathlib import Path
 
 from PyQt6.QtGui import QFont
 from PyQt6.QtWidgets import QApplication, QFileDialog, QMessageBox
@@ -18,10 +17,7 @@ from PyQt6.QtWidgets import QApplication, QFileDialog, QMessageBox
 from app.dashboard import DashboardWindow
 from app.theme import DARK_THEME_QSS
 from app.workers import ScanWorker
-from core.storage.database import Database
-
-# Resolve DB path relative to this file (project root)
-_DB_PATH: Path = Path(__file__).resolve().parent / "mailintel.db"
+from core.scan import ScanSession
 
 
 def handle_select_folder_and_analyze(window: DashboardWindow) -> None:
@@ -41,36 +37,17 @@ def handle_select_folder_and_analyze(window: DashboardWindow) -> None:
     if not folder_path:
         return
 
-    # Show progress UI
     window.show_scan_progress()
 
-    # Create the worker (parented to window so Qt handles cleanup)
-    worker = ScanWorker(
-        folder_path=folder_path,
-        db_path=str(_DB_PATH),
-        parent=window,
-    )
-
-    # Wire cancel button
+    # Parented to the window so Qt handles cleanup
+    worker = ScanWorker(folder_path=folder_path, parent=window)
     window.cancel_button.clicked.connect(worker.cancel)
-
-    # Progress → update bar
     worker.progress.connect(window.update_scan_progress)
 
-    # Finished → refresh table from DB, hide progress
-    def on_finished(result: dict) -> None:
-        window.hide_scan_progress(result)
-
-        # Refresh table and KPIs from the database (source of truth)
-        db = Database(str(_DB_PATH))
-        window.populate_table_from_db(db)
-        window.update_kpi_from_db(db)
-        db.close()
-
-        # Stash the worker ref so it isn't GC'd before it's truly done
+    def on_finished(session: ScanSession) -> None:
+        window.show_scan(session)
         window._scan_worker = None  # type: ignore[attr-defined]
 
-    # Error → show message box and hide progress
     def on_error(msg: str) -> None:
         window.hide_scan_progress()
         QMessageBox.critical(window, "Scan Error", msg)
@@ -87,23 +64,12 @@ def handle_select_folder_and_analyze(window: DashboardWindow) -> None:
 def main() -> None:
     app = QApplication(sys.argv)
     app.setApplicationName("MailIntel")
-
-    # Set base font
-    font = QFont("Segoe UI", 10)
-    app.setFont(font)
-
-    # Apply global dark threat intelligence QSS theme
+    app.setFont(QFont("Segoe UI", 10))
     app.setStyleSheet(DARK_THEME_QSS)
 
-    # Launch dashboard window.  It starts in an empty state; data appears
-    # only after the analyst selects a folder and a scan finishes.
-    window = DashboardWindow(db_path=_DB_PATH)
-
-    # Wire up the 'Select .eml Folder & Analyze' button
-    window.analyze_button.clicked.connect(
-        lambda: handle_select_folder_and_analyze(window)
-    )
-
+    # The window starts empty; data appears after a folder is scanned.
+    window = DashboardWindow()
+    window.analyze_button.clicked.connect(lambda: handle_select_folder_and_analyze(window))
     window.show()
 
     sys.exit(app.exec())

@@ -22,8 +22,8 @@ for n in ("1", "2"):          # 1 = ham, 2 = spam
 shutil.rmtree("data/_extract")
 ```
 
-Then, for example: `mailintel scan data/2 --db spam_test.db` (a separate database, so your
-real analysis database stays clean). Delete `data/1` and `data/2` again when finished.
+Then, for example: `mailintel scan data/2` (nothing is stored; the results are only
+printed). Delete `data/1` and `data/2` again when finished.
 
 ## About the "Email Dataset"
 
@@ -36,5 +36,3 @@ it is generic spam, not targeted phishing. Mention both limits when you report r
 
 * Never put real company mail in this folder; it is outside the tracked area but still part
   of the project directory.
-* Keep test and evaluation databases separate from `mailintel.db` (use `--db`), so the
-  application database only contains the mail you actually want to analyse.

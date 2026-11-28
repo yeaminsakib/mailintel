@@ -9,11 +9,10 @@ from pathlib import Path
 
 import pytest
 
-from app.dashboard import DashboardWindow
+from app.dashboard import PAGE_GRAPH, DashboardWindow
 from core.parser.models import AuthResults, HeaderInfo, ParsedEmail
+from core.scan import ScanSession
 from core.scoring import RiskScorer, email_flag_inputs, score_emails
-from core.storage.database import Database
-from core.storage.ingest import ingest_parsed_email
 
 
 @pytest.fixture(scope="module")
@@ -116,26 +115,20 @@ def _mail(sha: str, *, subject: str, from_addr: str, return_path: str = "", file
 
 
 @pytest.fixture
-def seeded(tmp_path: Path) -> Path:
-    path = tmp_path / "flags.db"
-    db = Database(path)
-    ingest_parsed_email(_mail(
+def seeded() -> ScanSession:
+    session = ScanSession(folder="mail")
+    session.add_mail(_mail(
         "aa", subject="Urgent: verify your account password", filename="spoof.eml",
-        from_addr='"support@paypal.com" <x7@mailer-xyz.top>', return_path="<bounce@spam-host.biz>"), db)
-    ingest_parsed_email(_mail(
-        "bb", subject="Minutes of Tuesday", filename="plain.eml", from_addr="Alice <alice@corp.com>"), db)
-    db.close()
-    return path
+        from_addr='"support@paypal.com" <x7@mailer-xyz.top>', return_path="<bounce@spam-host.biz>"))
+    session.add_mail(_mail(
+        "bb", subject="Minutes of Tuesday", filename="plain.eml", from_addr="Alice <alice@corp.com>"))
+    return session
 
 
-class TestStoredMailScore:
-    def test_flagged_mail_scores_higher_and_says_why(self, seeded: Path, scorer: RiskScorer) -> None:
-        db = Database(seeded)
-        try:
-            rows = {r["filename"]: r for r in db.search_emails()}
-            scores = score_emails(scorer, db, list(rows.values()))
-        finally:
-            db.close()
+class TestMailScore:
+    def test_flagged_mail_scores_higher_and_says_why(self, seeded: ScanSession, scorer: RiskScorer) -> None:
+        rows = {r["filename"]: r for r in seeded.mails}
+        scores = score_emails(scorer, seeded, list(rows.values()))
         spoof, plain = scores[rows["spoof.eml"]["id"]], scores[rows["plain.eml"]["id"]]
         factors = _factors(spoof)
         assert {"return_path_mismatch", "display_name_spoof", "subject_lure"} <= set(factors)
@@ -144,21 +137,27 @@ class TestStoredMailScore:
         assert plain.score < 5
         assert spoof.score == round(sum(f.points for f in spoof.breakdown), 1)
 
-    def test_mails_page_explains_the_new_factors(self, seeded: Path, qtbot) -> None:
-        window = DashboardWindow(db_path=seeded)
+    def test_mail_view_explains_the_new_factors(self, seeded: ScanSession, qtbot) -> None:
+        from PyQt6.QtWidgets import QLabel
+
+        window = DashboardWindow()
         qtbot.addWidget(window)
-        window.select_nav_button(5)
-        window.mail_table.selectRow(0)                       # riskiest first
-        text = window.mail_summary.toPlainText()
+        window.show_scan(seeded)
+        window.type_filter.setCurrentIndex(window.type_filter.findText("Email"))
+        row = next(r for r in range(window.ioc_table.rowCount())
+                   if window.ioc_table.item(r, 0).text() == "x7@mailer-xyz.top")
+        window.ioc_table.selectRow(row)
+        text = " | ".join(lbl.text() for lbl in window.drawer_content.findChildren(QLabel))
         for expected in ("display_name_spoof", "return_path_mismatch", "subject_lure", "urgent wording"):
             assert expected in text
 
-    def test_graph_node_uses_the_same_flags(self, seeded: Path, qtbot) -> None:
-        window = DashboardWindow(db_path=seeded)
+    def test_graph_node_uses_the_same_flags(self, seeded: ScanSession, qtbot) -> None:
+        window = DashboardWindow()
         qtbot.addWidget(window)
+        window.show_scan(seeded)
         # these checks are about the old entity-network view (no longer the default)
         window.graph_view_combo.setCurrentIndex(window.graph_view_combo.findData("network"))
-        window.select_nav_button(2)
+        window.select_nav_button(PAGE_GRAPH)
         scores = {d["label"]: d["risk_score"] for _, d in window.graph_builder.graph.nodes(data=True)
                   if d.get("entity_type") == "email"}
         flagged = next(v for k, v in scores.items() if k.startswith("Urgent"))

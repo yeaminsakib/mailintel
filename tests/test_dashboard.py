@@ -2,11 +2,13 @@
 tests/test_dashboard.py
 Unit and integration tests for app/dashboard.py.
 
+The window shows one scan held in memory (``show_scan``); nothing is stored.
 Runs in headless / offscreen Qt mode.
 """
 from __future__ import annotations
 
 import os
+import shutil
 from pathlib import Path
 
 import pytest
@@ -16,9 +18,15 @@ os.environ["QTWEBENGINE_CHROMIUM_FLAGS"] = "--disable-gpu --no-sandbox"
 
 from PyQt6.QtWidgets import QApplication, QLabel
 
-from app.dashboard import DashboardWindow, RiskBadge, severity_from_score
-from core.parser.eml_parser import parse_eml_file
-from core.storage.database import Database
+from app.dashboard import (
+    PAGE_CONFIG,
+    PAGE_GRAPH,
+    PAGE_INTEL,
+    DashboardWindow,
+    RiskBadge,
+    severity_from_score,
+)
+from core.scan import ScanSession, scan_folder
 
 _FIXTURES = Path(__file__).parent / "fixtures"
 
@@ -34,33 +42,31 @@ def qapp() -> QApplication:
 
 
 @pytest.fixture
-def test_db_path(tmp_path: Path) -> Path:
-    """Create a temporary SQLite database with seed emails and IOCs."""
-    db_file = tmp_path / "test_mailintel.db"
-    db = Database(db_file)
-
-    # One stored email with three indicators, recorded as one folder load
-    eid = db.upsert_email(parse_eml_file(_FIXTURES / "01_phishing_link.eml"))
-
-    i1 = db.upsert_ioc("ipv4", "198.51.100.22")
-    i2 = db.upsert_ioc("domain", "paypal-secure-verify.com")
-    i3 = db.upsert_ioc("url", "http://evil.com/payload.exe")
-    for ioc_id in (i1, i2, i3):
-        db.link_email_ioc(eid, ioc_id, context="body")
-    load_id = db.create_load("fixtures", started_at="2026-11-23T10:00:00+00:00", emails_new=1)
-    db.add_emails_to_load(load_id, [eid])
-
-    # Insert enrichment for i1
-    db.upsert_enrichment(
-        ioc_id=i1,
-        provider="virustotal",
-        raw_json='{"data": {"attributes": {"last_analysis_stats": {"malicious": 14, "suspicious": 2, "harmless": 50, "undetected": 2}}}}',
-        verdict="malicious",
-        score=75.0,
+def session(tmp_path: Path) -> ScanSession:
+    """One scanned fixture mail (1 URL, 2 domains, 1 address) plus a VirusTotal lookup."""
+    folder = tmp_path / "mail"
+    folder.mkdir()
+    shutil.copy(_FIXTURES / "01_phishing_link.eml", folder)
+    scanned = scan_folder(folder)
+    domain = next(i for i in scanned.iocs.values() if i["value"] == "malicious-credential-harvest.com")
+    scanned.add_enrichment(
+        domain["id"], "virustotal",
+        {"data": {"attributes": {"last_analysis_stats": {"malicious": 14, "suspicious": 2,
+                                                         "harmless": 50, "undetected": 2}}}},
+        verdict="malicious", score=75.0,
     )
+    return scanned
 
-    db.close()
-    return db_file
+
+@pytest.fixture
+def window(qapp, session: ScanSession) -> DashboardWindow:
+    w = DashboardWindow()
+    w.show_scan(session)
+    return w
+
+
+def _row_of(window: DashboardWindow, value: str) -> int:
+    return next(r for r in range(window.ioc_table.rowCount()) if window.ioc_table.item(r, 0).text() == value)
 
 
 def test_severity_from_score():
@@ -74,194 +80,142 @@ def test_severity_from_score():
     assert severity_from_score(0.0) == "LOW"
 
 
-def _loaded_window(db_path: Path) -> DashboardWindow:
-    """Open the dashboard and show the latest load, as happens after a scan finishes."""
-    window = DashboardWindow(db_path=db_path)
-    db = Database(db_path)
-    latest = db.get_loads()[0]["id"]
-    db.close()
-    window.show_load(latest)
-    return window
-
-
-def test_dashboard_starts_empty_even_with_data(qapp, test_db_path):
-    window = DashboardWindow(db_path=test_db_path)
+def test_dashboard_starts_empty(qapp):
+    window = DashboardWindow()
+    assert window.session is None
     assert window.ioc_table.rowCount() == 0
     assert window.kpi_cards["unique_iocs"].text() == "0"
+    assert not window.clean_all_btn.isEnabled()
 
 
-def test_dashboard_initialization(qapp, test_db_path):
-    window = _loaded_window(test_db_path)
+def test_navigation_has_only_the_remaining_pages(qapp):
+    window = DashboardWindow()
+    assert [b.text().split("\n")[1] for b in window.nav_buttons] == ["Dash", "Graph", "Intel", "Config"]
+    assert window.stacked_widget.count() == 4
+    for name in ("cases_table", "mails_page", "scans_table", "add_to_case_btn", "get_db"):
+        assert not hasattr(window, name), name
+
+
+def test_dashboard_shows_the_scan(window, session):
     # "All Types" hides URLs; the KPI still counts every IOC
-    assert window.ioc_table.rowCount() == 2
-    assert window.kpi_cards["unique_iocs"].text() == "3"
+    assert window.ioc_table.rowCount() == 3
+    assert window.kpi_cards["unique_iocs"].text() == "4"
     assert window.kpi_cards["total_emails"].text() == "1"
+    assert "1 mail(s) from mail" in window.load_info_label.text()
+    assert window.clean_all_btn.isEnabled()
 
 
-def test_dashboard_type_filter(qapp, test_db_path):
-    window = _loaded_window(test_db_path)
+def test_lookup_kept_in_the_session_raises_the_score(window):
+    row = _row_of(window, "malicious-credential-harvest.com")
+    data = window.ioc_table.item(row, 0).data(0x0100)
+    assert data["enrichments"] and data["enrichments"][0]["provider"] == "virustotal"
+    assert data["score"] > 0
 
-    # Filter to IPv4
-    idx = window.type_filter.findText("IPv4")
-    window.type_filter.setCurrentIndex(idx)
+
+def test_dashboard_type_filter(window):
+    window.type_filter.setCurrentIndex(window.type_filter.findText("Email"))
     assert window.ioc_table.rowCount() == 1
-    assert window.ioc_table.item(0, 0).text() == "198.51.100.22"
+    assert window.ioc_table.item(0, 0).text() == "security@alert-service.com"
 
     # URLs are still reachable through their own filter
     window.type_filter.setCurrentIndex(window.type_filter.findText("URL"))
     assert window.ioc_table.rowCount() == 1
 
-    # Reset filter ("All Types" excludes URLs)
-    window.type_filter.setCurrentIndex(0)
+    window.type_filter.setCurrentIndex(0)                   # "All Types" excludes URLs
+    assert window.ioc_table.rowCount() == 3
+    window.search_bar.setText("ALERT-service")
     assert window.ioc_table.rowCount() == 2
 
 
-def test_clicking_an_ioc_opens_its_mail_on_the_right(qapp, test_db_path):
-    window = _loaded_window(test_db_path)
-    window.ioc_table.selectRow(0)                      # 198.51.100.22
+def test_clicking_an_ioc_opens_its_mail_on_the_right(window):
+    window.ioc_table.selectRow(_row_of(window, "security@alert-service.com"))
     texts = " | ".join(label.text() for label in window.drawer_content.findChildren(QLabel))
     assert "Urgent Security Verification" in texts     # subject of the fixture mail
     assert "WHY THIS SCORE" in texts and "AUTHENTICATION" in texts
     assert window.drawer_content.findChildren(RiskBadge)      # mail verdict badge
 
 
-def test_copy_defanged_ioc(qapp, test_db_path):
-    window = DashboardWindow(db_path=test_db_path)
+def test_remove_and_restore_an_indicator(window):
+    row = _row_of(window, "alert-service.com")
+    ioc_id = window.ioc_table.item(row, 0).data(0x0100)["id"]
+    window.ioc_table.selectRow(row)
+    window.delete_selected_ioc()                       # the Delete key
+    assert "alert-service.com" not in {window.ioc_table.item(r, 0).text()
+                                       for r in range(window.ioc_table.rowCount())}
+    assert window.kpi_cards["unique_iocs"].text() == "3"
+    assert "(1 removed)" in window.record_count_label.text()
+    assert ioc_id in window.session.iocs                # only hidden from the table
+    window.restore_removed_iocs()
+    assert window.ioc_table.rowCount() == 3
+
+
+def test_clean_all_drops_the_scan(window):
+    window.clean_dashboard()
+    assert window.session is None
+    assert window.ioc_table.rowCount() == 0 and window.kpi_cards["total_emails"].text() == "0"
+    assert not window.clean_all_btn.isEnabled()
+
+
+def test_a_new_scan_replaces_the_old_one(window, tmp_path):
+    other = tmp_path / "other"
+    other.mkdir()
+    shutil.copy(_FIXTURES / "07_reply_to_mismatch.eml", other)
+    window.show_scan(scan_folder(other))
+    values = {window.ioc_table.item(r, 0).text() for r in range(window.ioc_table.rowCount())}
+    assert "security@alert-service.com" not in values
+    assert window.kpi_cards["total_emails"].text() == "1"
+
+
+def test_copy_defanged_ioc(qapp):
+    window = DashboardWindow()
     window.copy_defanged_ioc("http://malware.com/path", "url")
     clipboard = QApplication.clipboard()
     assert clipboard.text() == "hXXp[://]malware[.]com/path"
 
 
-def test_cases_page_crud(qapp, test_db_path):
-    window = DashboardWindow(db_path=test_db_path)
-    window.select_nav_button(1)  # Cases tab
-
-    db = window.get_db()
-    cid = db.create_case(
-        title="Test Spearphish",
-        description="Targeting Finance",
-        notes="Initial note",
-        priority="high",
-    )
-    window.load_cases_data()
-    assert window.cases_table.rowCount() == 1
-    assert window.case_metric_labels["open"].text() == "1"
-
-    # Select case
-    window.cases_table.selectRow(0)
-    assert "CASE-0001" in window.case_selected_title.text()
-    assert window.case_notes_editor.toPlainText() == "Initial note"
-
-    # Update notes
-    window.case_notes_editor.setPlainText("Updated analyst note")
-    window.handle_save_case_notes()
-    assert db.get_case(cid)["notes"] == "Updated analyst note"
-
-    # Toggle status to closed
-    window.handle_toggle_case_status()
-    assert db.get_case(cid)["status"] == "closed"
-    assert window.case_metric_labels["closed"].text() == "1"
-
-    db.delete_case(cid)
-    db.close()
-
-
-def test_intel_page(qapp, test_db_path):
-    window = DashboardWindow(db_path=test_db_path)
-    window.select_nav_button(3)  # Intel tab
+def test_intel_page_counts_lookups_of_this_scan(window):
+    window.select_nav_button(PAGE_INTEL)
     assert window.mitre_table.rowCount() > 0
-    assert "virustotal" in window.feed_status_widgets
+    _status, lookups = window.feed_status_widgets["virustotal"]
+    assert lookups.text().startswith("1 lookups in this scan (1 flagged malicious)")
 
 
-def test_config_page_yaml(qapp, test_db_path):
-    window = DashboardWindow(db_path=test_db_path)
-    window.select_nav_button(4)  # Config tab
+def test_config_page_yaml(qapp):
+    window = DashboardWindow()
+    window.select_nav_button(PAGE_CONFIG)
     assert len(window.whitelist_editor.toPlainText()) > 0
     assert len(window.weights_editor.toPlainText()) > 0
 
 
-def test_graph_page_correlation_and_drawer(qapp, test_db_path):
-    db = Database(test_db_path)
-    # Seed sample email records in the test database
-    import json
-    parsed_email_data = {
-        "headers_json": json.dumps({
-            "subject": "Wire Transfer Request #99",
-            "from_addr": "cfo@fakecorp.com",
-            "reply_to": "attacker@darkweb.org",
-        }),
-        "first_hop_ip": "198.51.100.22",
-    }
-    cur = db._conn.execute(
-        """
-        INSERT INTO emails (file_sha256, filename, filepath, headers_json, auth_json, received_json, first_hop_ip, first_seen, last_seen)
-        VALUES ('f'*64, 'email1.eml', 'path1', ?, '{}', '[]', ?, datetime('now'), datetime('now'))
-        RETURNING id
-        """,
-        (parsed_email_data["headers_json"], parsed_email_data["first_hop_ip"]),
-    )
-    eid = cur.fetchone()[0]
-    # Link email to the seeded IOC (198.51.100.22)
-    db.link_email_ioc(email_id=eid, ioc_id=1, context="first_hop")
-    db.batch_commit()
-    db.close()
-
-    window = DashboardWindow(db_path=test_db_path)
-    # Switch to Graph tab
-    # these checks are about the old entity-network view (no longer the default)
+def test_graph_page_network_view_and_drawer(window):
     window.graph_view_combo.setCurrentIndex(window.graph_view_combo.findData("network"))
-    window.select_nav_button(2)
+    window.select_nav_button(PAGE_GRAPH)
 
     # Header stats label must show real active graph counts (not hardcoded static text)
     assert "Active Graph:" in window.graph_stats_label.text()
-    assert "Nodes" in window.graph_stats_label.text()
     assert "Campaigns Clustered" in window.graph_stats_label.text()
-
-    # Web view must be initialized
     assert window.graph_web_view is not None
-
-    # Graph builder must have built entities
     assert window.graph_builder.graph.number_of_nodes() > 0
 
-    # Test clicking a node in the graph
-    node_id = f"email_{eid}"
-    window.on_graph_node_clicked(node_id)
-    # Drawer must be populated with details (not empty placeholder)
+    window.on_graph_node_clicked("email_1")
     assert window.graph_drawer_vbox.count() > 1
-
-    # Test deselecting node resets drawer
     window.on_graph_node_deselected()
     assert window.graph_drawer_vbox.count() == 2
 
-    # Test filtering by campaign
-    if window.graph_campaign_combo.count() > 1:
-        window.graph_campaign_combo.setCurrentIndex(1)
-        assert window.graph_builder.graph.number_of_nodes() > 0
+
+def test_graph_page_without_a_scan(qapp):
+    window = DashboardWindow()
+    window.select_nav_button(PAGE_GRAPH)
+    assert "Nothing scanned yet" in window.graph_stats_label.text()
 
 
-def test_case_view_lists_subject_and_sender(qapp, test_db_path):
-    """Linked mails must show their real subject/sender, not '(no subject)  []'."""
-    window = DashboardWindow(db_path=test_db_path)
-    db = window.get_db()
-    email = db.get_all_emails()[0]
-    cid = db.create_case(title="Subjects", description="", notes="", priority="low")
-    db.add_email_to_case(cid, email["id"])
-    window.load_cases_data()
-    window.cases_table.selectRow(0)
-    text = window.case_saved_data.toPlainText()
-    assert email["subject"] and email["subject"][:20] in text
-    assert "(no subject)" not in text
-    assert email["from_addr"] in text
-    db.close()
-
-
-def test_scan_issues_button_and_report(qapp, test_db_path):
+def test_scan_issues_button_and_report(qapp):
     """Skipped/failed files from a scan must be visible to the analyst."""
-    window = DashboardWindow(db_path=test_db_path)
+    window = DashboardWindow()
     assert window.scan_issues_btn.isHidden()
 
     window.hide_scan_progress({
-        "emails_scanned": 3, "emails_new": 2, "emails_duplicate": 1, "iocs_found": 5,
+        "emails_new": 2, "emails_duplicate": 1,
         "files_skipped": 1, "files_failed": 1, "cancelled": False,
         "problems": [
             {"kind": "empty", "name": "e.eml", "reason": "file is empty (0 bytes)"},
@@ -270,15 +224,15 @@ def test_scan_issues_button_and_report(qapp, test_db_path):
         "problems_total": 4,
     })
     assert not window.scan_issues_btn.isHidden()
-    assert "4" in window.scan_issues_btn.text()
+    assert "4 files not read" in window.scan_issues_btn.text()
     report = window.format_scan_problems()
     assert "e.eml" in report and "boom" in report and "and 2 more" in report
     message = window.statusBar().currentMessage()
-    assert "2 new" in message and "1 already stored" in message and "1 failed" in message
+    assert "2 emails read" in message and "1 duplicate" in message and "1 failed" in message
 
     # a clean scan hides the button again
     window.hide_scan_progress({
-        "emails_scanned": 1, "emails_new": 0, "emails_duplicate": 1, "iocs_found": 0,
+        "emails_new": 1, "emails_duplicate": 0,
         "files_skipped": 0, "files_failed": 0, "cancelled": False, "problems": [], "problems_total": 0,
     })
     assert window.scan_issues_btn.isHidden()

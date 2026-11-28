@@ -1,7 +1,7 @@
 """
 tests/test_dashboard_mail_risk.py
 Dashboard "Mail Risk" column: for each indicator, is a mail of this load that
-contains it HIGH RISK (mail score >= 50) or LOW RISK?
+contains it HIGH RISK (mail score >= 50) or LOW RISK?  (scan held in memory)
 """
 from __future__ import annotations
 
@@ -10,8 +10,7 @@ from pathlib import Path
 import pytest
 
 from app.dashboard import MAIL_HIGH_RISK_SCORE, DashboardWindow
-from core.storage.database import Database
-from core.storage.scan import scan_folder
+from core.scan import scan_folder
 
 PHISH = """Received: from relay.bad.example ([185.220.101.50]) by mx.corp.com; Mon, 2 Nov 2026 10:00:00 +0000
 Authentication-Results: mx.corp.com; spf=fail smtp.mailfrom=evil-pay.org; dkim=fail; dmarc=fail
@@ -65,13 +64,9 @@ def window(tmp_path: Path, qtbot) -> DashboardWindow:
     (folder / "phish.eml").write_text(PHISH, encoding="utf-8")
     (folder / "ordinary.eml").write_text(ORDINARY, encoding="utf-8")
     (folder / "other.eml").write_text(OTHER, encoding="utf-8")
-    db_path = tmp_path / "risk.db"
-    db = Database(db_path)
-    result = {**scan_folder(folder, db).to_dict(), "iocs_found": 0}
-    db.close()
-    w = DashboardWindow(db_path=db_path)
+    w = DashboardWindow()
     qtbot.addWidget(w)
-    w.hide_scan_progress(result)
+    w.show_scan(scan_folder(folder))
     w.type_filter.setCurrentIndex(w.type_filter.findText("All Types"))
     return w
 
@@ -109,7 +104,7 @@ def test_tooltip_and_row_data_explain_the_verdict(window) -> None:
     row = next(r for r in range(window.ioc_table.rowCount())
                if window.ioc_table.item(r, 0).text() == "185.220.101.50")
     tip = window.ioc_table.item(row, 3).toolTip()
-    assert "1 of 2 mail(s) in this load are high risk" in tip
+    assert "1 of 2 mail(s) in this scan are high risk" in tip
     data = window.ioc_table.item(row, 0).data(0x0100)
     assert data["mail_risk"]["high"] == 1 and data["mail_risk"]["total"] == 2
     assert data["mail_risk"]["max"] >= MAIL_HIGH_RISK_SCORE
@@ -126,15 +121,12 @@ def test_same_score_as_the_mail_view(window) -> None:
     assert f"Mail risk score {max_score:.0f}/100" in texts
 
 
-def test_mail_risk_is_recomputed_for_a_new_load(window, tmp_path: Path) -> None:
+def test_mail_risk_is_recomputed_for_a_new_scan(window, tmp_path: Path) -> None:
     assert window._mail_risk_cache is not None
     folder = tmp_path / "second"
     folder.mkdir()
     (folder / "other.eml").write_text(OTHER, encoding="utf-8")
-    db = Database(window.db_path)
-    result = {**scan_folder(folder, db).to_dict(), "iocs_found": 0}
-    db.close()
-    window.hide_scan_progress(result)
+    window.show_scan(scan_folder(folder))
     risk = _risk_by_value(window)
     assert "billing@evil-pay.org" not in risk
     assert risk["carol@partner-example.com"] == "LOW RISK"

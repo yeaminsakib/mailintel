@@ -3,7 +3,7 @@ core/enrichment/models.py
 Normalized data models for enrichment results.
 
 All providers return their results as an :class:`EnrichmentResult`, ensuring
-a uniform interface for the scoring engine, the UI, and the SQLite cache.
+a uniform interface for the scoring engine and the UI.
 """
 from __future__ import annotations
 
@@ -35,7 +35,7 @@ class EnrichmentResult:
     error : str | None
         Error message if the query failed.
     cached : bool
-        ``True`` if this result was served from the SQLite cache.
+        ``True`` if this result is an earlier lookup reused from the scan session.
     """
 
     provider: str

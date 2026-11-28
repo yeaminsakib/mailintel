@@ -1,6 +1,6 @@
 """
 tests/test_workers.py
-Tests for app/workers.py (ScanWorker, ExportWorker, EnrichWorker) and app/theme.py.
+Tests for app/workers.py (ScanWorker, EnrichWorker) and app/theme.py.
 """
 from __future__ import annotations
 
@@ -8,10 +8,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 from app.theme import DARK_THEME_QSS
-from app.workers import EnrichWorker, ExportWorker, ScanWorker
-from core.parser.eml_parser import parse_eml_file
-from core.storage.database import Database
-from core.storage.ingest import ingest_parsed_email
+from app.workers import EnrichWorker, ScanWorker
+from core.enrichment.models import EnrichmentResult
 
 
 def test_theme_qss_defined():
@@ -47,8 +45,8 @@ def test_scan_worker_empty_folder(tmp_path: Path):
     worker.run()
 
     assert len(results) == 1
-    assert results[0]["emails_scanned"] == 0
-    assert results[0]["cancelled"] is False
+    assert results[0].report.emails_read == 0
+    assert results[0].report.cancelled is False
 
 
 def test_scan_worker_successful_scan(tmp_path: Path):
@@ -58,8 +56,7 @@ def test_scan_worker_successful_scan(tmp_path: Path):
     (scan_dir / "msg1.eml").write_text("From: a@b.com\nSubject: Test 1\n\nhttp://link1.com\n", encoding="utf-8")
     (scan_dir / "msg2.eml").write_text("From: c@d.com\nSubject: Test 2\n\nhttp://link2.com\n", encoding="utf-8")
 
-    db_path = str(tmp_path / "scan_worker.db")
-    worker = ScanWorker(str(scan_dir), db_path=db_path)
+    worker = ScanWorker(str(scan_dir))
 
     progress_events = []
     results = []
@@ -70,9 +67,12 @@ def test_scan_worker_successful_scan(tmp_path: Path):
 
     assert len(progress_events) == 2
     assert len(results) == 1
-    assert results[0]["emails_scanned"] == 2
-    assert results[0]["emails_new"] == 2
-    assert results[0]["cancelled"] is False
+    report = results[0].report.to_dict()
+    assert report["emails_scanned"] == 2
+    assert report["emails_new"] == 2
+    assert report["cancelled"] is False
+    assert results[0].mail_count == 2
+    assert list(tmp_path.rglob("*.db*")) == []             # nothing written to disk
 
 
 def test_scan_worker_cancellation(tmp_path: Path):
@@ -82,8 +82,7 @@ def test_scan_worker_cancellation(tmp_path: Path):
     for i in range(5):
         (scan_dir / f"msg{i}.eml").write_text(f"From: user{i}@test.com\nSubject: T\n\nHello\n", encoding="utf-8")
 
-    db_path = str(tmp_path / "cancel_worker.db")
-    worker = ScanWorker(str(scan_dir), db_path=db_path)
+    worker = ScanWorker(str(scan_dir))
 
     # Cancel before run
     worker.cancel()
@@ -92,66 +91,26 @@ def test_scan_worker_cancellation(tmp_path: Path):
     worker.run()
 
     assert len(results) == 1
-    assert results[0]["cancelled"] is True
+    assert results[0].report.cancelled is True
 
 
-def test_export_worker_success(tmp_path: Path):
-    """ExportWorker exports cases and emits finished."""
-    db_path = str(tmp_path / "export_worker.db")
-    db = Database(db_path)
-    eml = tmp_path / "sample.eml"
-    eml.write_text("From: x@y.com\nSubject: Exp\n\nhttp://bad.com\n", encoding="utf-8")
-    parsed = parse_eml_file(eml)
-    ingest_parsed_email(parsed, db)
-    db.close()
+def test_enrich_worker_returns_lookups_and_score():
+    """EnrichWorker asks the providers, re-scores, and only returns the results."""
+    worker = EnrichWorker(ioc_id=7, ioc_type="domain", ioc_value="evil-phish.net", frequency=2)
 
-    out_dir = str(tmp_path / "exports")
-    worker = ExportWorker(out_dir, db_path=db_path)
-
-    results = []
-    worker.finished.connect(results.append)
-    worker.run()
-
-    assert len(results) == 1
-    assert results[0]["error"] is None
-    assert len(results[0]["files_written"]) > 0
-
-
-def test_export_worker_error():
-    """ExportWorker handles unhandled exception during export."""
-    worker = ExportWorker("/invalid/path/that/cannot/exist/??<>*|")
-    results = []
-    worker.finished.connect(results.append)
-    worker.run()
-
-    assert len(results) == 1
-    assert results[0]["error"] is not None
-
-
-def test_enrich_worker(tmp_path: Path):
-    """EnrichWorker enriches IOC, rescores, and emits results."""
-    db_path = str(tmp_path / "enrich_worker.db")
-    db = Database(db_path)
-    ioc_id = db.upsert_ioc("domain", "evil-phish.net")
-    db.close()
-
-    worker = EnrichWorker(
-        ioc_id=ioc_id,
-        ioc_type="domain",
-        ioc_value="evil-phish.net",
-        frequency=2,
-        db_path=db_path,
-        force_refresh=False,
-    )
-
+    found = EnrichmentResult(provider="otx", ioc_type="domain", ioc_value="evil-phish.net",
+                             verdict="malicious", score=80.0, tags=["phishing"], raw={"pulses": 3})
+    failed = EnrichmentResult(provider="rdap", ioc_type="domain", ioc_value="evil-phish.net", error="timeout")
     with patch("core.enrichment.manager.EnrichmentManager.enrich_ioc") as mock_enrich:
-        mock_enrich.return_value = []
+        mock_enrich.return_value = [found, failed]
         results = []
         worker.finished.connect(results.append)
         worker.run()
 
-        assert len(results) == 1
-        assert results[0]["ioc_id"] == ioc_id
-        assert results[0]["ioc_type"] == "domain"
-        assert "score" in results[0]
-        assert "breakdown" in results[0]
+    assert mock_enrich.call_args.kwargs["force_refresh"] is True
+    assert len(results) == 1
+    data = results[0]
+    assert (data["ioc_id"], data["ioc_type"]) == (7, "domain")
+    assert [lk["provider"] for lk in data["lookups"]] == ["otx"]           # failed lookups are dropped
+    assert data["lookups"][0]["raw"]["_tags"] == ["phishing"]
+    assert "score" in data and "breakdown" in data

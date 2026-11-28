@@ -5,13 +5,12 @@ Mail-flow graph: from one sending IP or domain, which recipients got mail and ho
 from __future__ import annotations
 
 import json
-from pathlib import Path
 
 import pytest
 from PyQt6.QtWebEngineWidgets import QWebEngineView
 from PyQt6.QtWidgets import QTableWidget
 
-from app.dashboard import DashboardWindow
+from app.dashboard import PAGE_GRAPH, DashboardWindow
 from app.graph_view import GraphPage
 from core.correlation.flows import (
     MORE_PREFIX,
@@ -25,8 +24,7 @@ from core.correlation.flows import (
     sender_key,
 )
 from core.parser.models import AuthResults, HeaderInfo, ParsedEmail, ReceivedHop
-from core.storage.database import Database
-from core.storage.ingest import ingest_parsed_email
+from core.scan import ScanSession
 
 
 def _row(eid: int, ip: str = "", frm: str = "", to: str = "", cc: str = "", subject: str = "s") -> dict:
@@ -176,26 +174,24 @@ class TestFlowGraph:
 # Graph page
 # ---------------------------------------------------------------------------
 
-def _ingest(db: Database, eid: str, ip: str, frm: str, to: str, subject: str) -> None:
+def _add(session: ScanSession, eid: str, ip: str, frm: str, to: str, subject: str) -> None:
     hop = ReceivedHop(from_host="relay.example.net", by_host="mx.corp.com", from_ip=ip,
                       timestamp=None, raw="", is_external=True)
-    ingest_parsed_email(ParsedEmail(
+    session.add_mail(ParsedEmail(
         filepath=f"/m/{eid}.eml", file_sha256=eid * 32,
         headers=HeaderInfo(from_addr=frm, to=to, subject=subject, date="Mon, 02 Nov 2026"),
         received_chain=[hop], first_external_hop=hop, auth_results=AuthResults(), body_plain="x",
-    ), db)
+    ))
 
 
 @pytest.fixture
-def flow_db(tmp_path: Path) -> Path:
-    path = tmp_path / "flow.db"
-    db = Database(path)
-    _ingest(db, "a1", "198.51.100.7", "x@spam-a.org", "alice@corp.com, bob@corp.com", "Win now")
-    _ingest(db, "a2", "198.51.100.7", "x@spam-a.org", "alice@corp.com", "Win again")
-    _ingest(db, "a3", "198.51.100.7", "y@spam-a.org", "carol@corp.com", "Invoice")
-    _ingest(db, "b1", "203.0.113.9", "z@spam-b.net", "alice@corp.com", "Hello")
-    db.close()
-    return path
+def flow_session() -> ScanSession:
+    session = ScanSession(folder="mail")
+    _add(session, "a1", "198.51.100.7", "x@spam-a.org", "alice@corp.com, bob@corp.com", "Win now")
+    _add(session, "a2", "198.51.100.7", "x@spam-a.org", "alice@corp.com", "Win again")
+    _add(session, "a3", "198.51.100.7", "y@spam-a.org", "carol@corp.com", "Invoice")
+    _add(session, "b1", "203.0.113.9", "z@spam-b.net", "alice@corp.com", "Hello")
+    return session
 
 
 def _drawer_tables(window: DashboardWindow) -> list[QTableWidget]:
@@ -209,14 +205,15 @@ def _rows(table: QTableWidget) -> list[tuple[str, str]]:
 
 
 class TestGraphPage:
-    def _open(self, path: Path, qtbot) -> DashboardWindow:
-        window = DashboardWindow(db_path=path)
+    def _open(self, session: ScanSession | None, qtbot) -> DashboardWindow:
+        window = DashboardWindow()
         qtbot.addWidget(window)
-        window.select_nav_button(2)
+        window.show_scan(session)
+        window.select_nav_button(PAGE_GRAPH)
         return window
 
-    def test_default_view_is_ip_to_recipients(self, flow_db: Path, qtbot) -> None:
-        window = self._open(flow_db, qtbot)
+    def test_default_view_is_ip_to_recipients(self, flow_session: ScanSession, qtbot) -> None:
+        window = self._open(flow_session, qtbot)
         assert window.graph_view_combo.currentData() == "ip"
         assert not hasattr(window, "graph_limit_combo")                       # no "Top N" any more
         assert not window.graph_focus_combo.isHidden() and window.graph_campaign_combo.isHidden()
@@ -224,82 +221,54 @@ class TestGraphPage:
         assert len(items) == 2                                                # every sender, busiest first
         assert items[0].startswith("198.51.100.7") and "3 mails → 3 recipients" in items[0]
         text = window.graph_stats_label.text()                                # the busiest is drawn
-        assert text.startswith("198.51.100.7: 3 mails → 3 recipients") and "2 sending IPs" in text
+        assert text.startswith("198.51.100.7: 3 mails → 3 recipients") and "2 sending IPs in this scan" in text
+        assert not hasattr(window, "graph_scan_combo")                        # one scan at a time
 
-    def test_clicking_a_sender_lists_recipients_with_counts_and_its_mails(self, flow_db: Path, qtbot) -> None:
-        window = self._open(flow_db, qtbot)
+    def test_clicking_a_sender_lists_recipients_with_counts_and_its_mails(self, flow_session: ScanSession, qtbot) -> None:
+        window = self._open(flow_session, qtbot)
         window.on_graph_node_clicked(SENDER_PREFIX + "198.51.100.7")
         recipients, mails = _drawer_tables(window)
         assert _rows(recipients) == [("alice@corp.com", "2"), ("bob@corp.com", "1"), ("carol@corp.com", "1")]
         assert {r[0] for r in _rows(mails)} == {"Win now", "Win again", "Invoice"}
 
-    def test_clicking_a_recipient_lists_who_mailed_it(self, flow_db: Path, qtbot) -> None:
-        window = self._open(flow_db, qtbot)
+    def test_clicking_a_recipient_lists_who_mailed_it(self, flow_session: ScanSession, qtbot) -> None:
+        window = self._open(flow_session, qtbot)
         window.on_graph_node_clicked(recipient_node_id("203.0.113.9", "alice@corp.com"))
         (senders,) = _drawer_tables(window)
         assert _rows(senders) == [("198.51.100.7", "2"), ("203.0.113.9", "1")]
 
-    def test_focus_on_one_ip(self, flow_db: Path, qtbot) -> None:
-        window = self._open(flow_db, qtbot)
+    def test_focus_on_one_ip(self, flow_session: ScanSession, qtbot) -> None:
+        window = self._open(flow_session, qtbot)
         window.graph_focus_combo.setCurrentIndex(window.graph_focus_combo.findData("203.0.113.9"))
         assert window.graph_stats_label.text().startswith("203.0.113.9: 1 mails → 1 recipients")
 
-    def test_domain_view(self, flow_db: Path, qtbot) -> None:
-        window = self._open(flow_db, qtbot)
+    def test_domain_view(self, flow_session: ScanSession, qtbot) -> None:
+        window = self._open(flow_session, qtbot)
         window.graph_view_combo.setCurrentIndex(window.graph_view_combo.findData("domain"))
         assert "sending domain" in window.graph_title_label.text()
         assert window.graph_focus_combo.findData("spam-a.org") == 0
         window.on_graph_node_clicked(SENDER_PREFIX + "spam-a.org")
         assert _rows(_drawer_tables(window)[0])[0] == ("alice@corp.com", "2")
 
-    def test_scan_selector_limits_senders_to_that_scan(self, flow_db: Path, qtbot) -> None:
-        db = Database(flow_db)
-        ids = {e["subject"]: e["id"] for e in db.get_all_emails()}
-        first = db.create_load("C:/mail/monday", started_at="2026-11-23T09:00:00+00:00", emails_new=3)
-        db.add_emails_to_load(first, [ids["Win now"], ids["Win again"], ids["Invoice"]])
-        second = db.create_load("C:/mail/tuesday", started_at="2026-11-24T09:00:00+00:00", emails_new=1)
-        db.add_emails_to_load(second, [ids["Hello"]])
-        db.close()
-        window = self._open(flow_db, qtbot)
-
-        scans = [window.graph_scan_combo.itemData(i) for i in range(window.graph_scan_combo.count())]
-        assert scans == [second, first, 0]                                    # newest first, then all
-        assert "tuesday" in window.graph_scan_combo.itemText(0) and "(1 mails)" in window.graph_scan_combo.itemText(0)
-        assert window.graph_scan_combo.currentData() == second               # newest scan is shown
+    def test_a_new_scan_replaces_the_graph(self, flow_session: ScanSession, qtbot) -> None:
+        window = self._open(flow_session, qtbot)
+        other = ScanSession(folder="other")
+        _add(other, "c1", "45.33.32.9", "q@other.org", "dave@corp.com", "New one")
+        window.show_scan(other)
         senders = [window.graph_focus_combo.itemData(i) for i in range(window.graph_focus_combo.count())]
-        assert senders == ["203.0.113.9"]
+        assert senders == ["45.33.32.9"]
+        window.clean_dashboard()
+        assert "Nothing scanned yet" in window.graph_stats_label.text()
 
-        window.graph_scan_combo.setCurrentIndex(window.graph_scan_combo.findData(first))
-        senders = [window.graph_focus_combo.itemData(i) for i in range(window.graph_focus_combo.count())]
-        assert senders == ["198.51.100.7"]
-        assert f"scan #{first}" in window.graph_stats_label.text()
-        window.load_graph_data()                                              # refresh keeps the choice
-        assert window.graph_scan_combo.currentData() == first
-
-        window.graph_scan_combo.setCurrentIndex(window.graph_scan_combo.findData(0))
-        assert window.graph_focus_combo.count() == 2 and "whole database" in window.graph_stats_label.text()
-
-    def test_a_new_scan_is_selected_when_it_appears(self, flow_db: Path, qtbot) -> None:
-        window = self._open(flow_db, qtbot)
-        assert window.graph_scan_combo.currentData() == 0                     # no scans recorded yet
-        db = Database(flow_db)
-        load = db.create_load("C:/mail/new", started_at="2026-11-24T10:00:00+00:00")
-        db.add_emails_to_load(load, [db.get_all_emails()[0]["id"]])
-        db.close()
-        window.load_graph_data()
-        assert window.graph_scan_combo.currentData() == load
-
-    def test_old_network_view_still_available(self, flow_db: Path, qtbot) -> None:
-        window = self._open(flow_db, qtbot)
+    def test_old_network_view_still_available(self, flow_session: ScanSession, qtbot) -> None:
+        window = self._open(flow_session, qtbot)
         window.graph_view_combo.setCurrentIndex(window.graph_view_combo.findData("network"))
         assert "Active Graph:" in window.graph_stats_label.text()
         assert window.graph_focus_combo.isHidden() and not window.graph_campaign_combo.isHidden()
 
-    def test_empty_database(self, tmp_path: Path, qtbot) -> None:
-        empty = tmp_path / "e.db"
-        Database(empty).close()
-        window = self._open(empty, qtbot)
-        assert "No emails ingested" in window.graph_stats_label.text()
+    def test_nothing_scanned(self, qtbot) -> None:
+        window = self._open(None, qtbot)
+        assert "Nothing scanned yet" in window.graph_stats_label.text()
 
 
 # ---------------------------------------------------------------------------
@@ -328,20 +297,21 @@ def test_flow_page_loads_and_clicks_reach_qt(qtbot) -> None:
 
 
 @pytest.mark.parametrize("width", [1100, 1380, 1920])
-def test_filter_bar_widgets_never_overlap(flow_db: Path, qtbot, width: int) -> None:
-    """Long sender / folder names must not push the boxes over the legend."""
+def test_filter_bar_widgets_never_overlap(flow_session: ScanSession, qtbot, width: int) -> None:
+    """Long sender names must not push the boxes over the legend."""
     from PyQt6.QtWidgets import QLabel, QWidget
 
-    window = DashboardWindow(db_path=flow_db)
+    window = DashboardWindow()
     qtbot.addWidget(window)
     window.resize(width, 860)
     window.show()
-    window.select_nav_button(2)
+    window.show_scan(flow_session)
+    window.select_nav_button(PAGE_GRAPH)
     long_text = "very-long-sending-domain-name.example-mailer-infrastructure.org   (1234 mails → 567 recipients)"
     bar = window.graph_view_combo.parentWidget()
     for view in ("ip", "network"):
         window.graph_view_combo.setCurrentIndex(window.graph_view_combo.findData(view))
-        for combo, data in ((window.graph_scan_combo, 999), (window.graph_focus_combo, "long.example.org"),
+        for combo, data in ((window.graph_focus_combo, "long.example.org"),
                             (window.graph_campaign_combo, "c-long")):
             combo.blockSignals(True)
             combo.insertItem(0, long_text, data)

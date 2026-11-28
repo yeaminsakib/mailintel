@@ -36,7 +36,7 @@ core/mapping/mitre_attack.py ← MitreMapper (behaviour tags → T-codes)
 | **AbuseIPDB** | 20 | Enrichment | `(confidence_score / 100) × 20`. Direct linear mapping from AbuseIPDB's 0–100 confidence. |
 | **Domain Age** | 15 | RDAP enrichment | < 7 days → 15 pts (newly registered). < 30 days → 10.5 pts. < 90 days → 6 pts. ≥ 90 days → 0. |
 | **Lookalike** | 15 | Brand list + algorithms | Homoglyph substitution detected → 15 pts. Levenshtein distance ≤ 2 → 12 pts. |
-| **Frequency** | 10 | Database | `min(frequency / 20 × 10, 10)`. IOCs seen across many emails score higher. |
+| **Frequency** | 10 | Current scan | `min(frequency / 20 × 10, 10)`. IOCs seen across many emails of the scan score higher. |
 
 ### Per-Email Factors
 
@@ -212,4 +212,4 @@ pytest tests/test_scoring.py tests/test_mitre.py -v
 
 4. **Graceful degradation**: Missing enrichment data → that factor simply contributes 0 points. The scorer never crashes.
 
-5. **MITRE integration**: Behaviour tags bridge the scoring engine to ATT&CK, enabling technique-level reporting in STIX exports and incident reports.
+5. **MITRE integration**: Behaviour tags bridge the scoring engine to ATT&CK, enabling technique-level reporting on the Intel page.

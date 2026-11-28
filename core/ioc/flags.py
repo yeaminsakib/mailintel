@@ -42,7 +42,7 @@ SUBJECT_PATTERNS: dict[str, re.Pattern[str]] = {
 
 @dataclass
 class MailFlags:
-    """Derived per-mail flags (stored as columns + ``flags_json``)."""
+    """Derived per-mail flags (kept on the mail row as fields + ``flags_json``)."""
 
     reply_to_mismatch: bool = False
     return_path_mismatch: bool = False
@@ -65,10 +65,9 @@ SUBJECT_PATTERN_LABELS: dict[str, str] = {
 
 
 def describe_flags(email: dict) -> list[str]:
-    """Readable labels for the flags of a stored mail row.
+    """Readable labels for the flags of a mail row of the scan.
 
-    Works on rows from ``Database.search_emails`` / ``get_recent_emails``.
-    Rows written before schema v2 have no flags and give an empty list.
+    A row without flags gives an empty list.
     """
     import json
 

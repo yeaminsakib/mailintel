@@ -10,7 +10,7 @@ from __future__ import annotations
 import re
 from html.parser import HTMLParser
 
-#: Upper bound for the body text kept in the database (characters).
+#: Upper bound for the body text kept for each mail of a scan (characters).
 MAX_BODY_CHARS: int = 100_000
 
 _SKIP_TAGS = frozenset({"script", "style", "head", "title"})

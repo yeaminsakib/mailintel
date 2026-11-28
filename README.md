@@ -5,7 +5,9 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![Code Style: Ruff](https://img.shields.io/badge/code%20style-ruff-000000.svg)](https://github.com/astral-sh/ruff)
 
-**MailIntel** is an enterprise-grade Digital Forensics and Incident Response (DFIR) platform engineered for rapid triage, automated IOC extraction, multi-feed enrichment, explainable risk scoring, attack campaign clustering, and threat intelligence sharing (STIX 2.1 & MISP).
+**MailIntel** is an enterprise-grade Digital Forensics and Incident Response (DFIR) platform engineered for rapid triage, automated IOC extraction, multi-feed enrichment, explainable risk scoring and attack campaign clustering.
+
+**Nothing is stored on disk.** A scan is held in memory only: scanning another folder replaces it and closing the app drops it, so the project never grows however often you scan.
 
 ---
 
@@ -28,7 +30,7 @@ flowchart TD
     end
 
     subgraph ENRICHMENT ["3. Multi-Feed Threat Enrichment"]
-        WL -->|Valid IOCs| MGR["Enrichment Manager & TTL Cache"]
+        WL -->|Valid IOCs| MGR["Enrichment Manager"]
         MGR --> VT["VirusTotal v3 API"]
         MGR --> ABIP["AbuseIPDB API"]
         MGR --> ABCH["abuse.ch (URLhaus, MalwareBazaar)"]
@@ -44,17 +46,14 @@ flowchart TD
         CLUSTER --> GRAPH["NetworkX Attack Infrastructure Graph"]
     end
 
-    subgraph PERSISTENCE ["5. Storage & Evidence Ledger"]
-        SCORER & CLUSTER --> SQLITE[("SQLite Database WAL Mode (core/storage)")]
-        SQLITE --> DEDUP["Cryptographic Deduplication (SHA-256)"]
+    subgraph SESSION ["5. Scan Session (memory only)"]
+        SCORER & CLUSTER --> MEM[("ScanSession (core/scan.py) - nothing written to disk")]
+        MEM --> DEDUP["Duplicate files in a folder skipped (SHA-256)"]
     end
 
-    subgraph PRESENTATION_EXPORT ["6. Interfaces & CTI Sharing"]
-        SQLITE --> GUI["PyQt6 Cyberpunk Dark Dashboard (app/)"]
-        SQLITE --> CLI["Headless Typer CLI (cli/main.py)"]
-        SQLITE --> EXPORT_STIX["STIX 2.1 Bundle (stix2)"]
-        SQLITE --> EXPORT_MISP["MISP 2.4 Event JSON"]
-        SQLITE --> EXPORT_REP["PDF & HTML Incident Reports (ReportLab)"]
+    subgraph PRESENTATION ["6. Interfaces"]
+        MEM --> GUI["PyQt6 Cyberpunk Dark Dashboard (app/)"]
+        MEM --> CLI["Headless Typer CLI (cli/main.py)"]
     end
 ```
 
@@ -74,12 +73,8 @@ flowchart TD
   - Direct mapping of observed email behaviours (e.g. `T1566.001`, `T1566.002`, `T1036`, `T1586.002`, `T1027.006`) using `data/mitre_map.yaml`.
 - **Campaign Clustering & Graph Visualization**:
   - Unsupervised clustering of related email attacks using shared IOCs, infrastructure, and TF-IDF subject cosine similarity.
-  - **Mail-flow graph** (default Graph view): from each sending IP or sending domain to the recipient addresses it mailed, with the number of mails per recipient; Top 10–100 senders, or one sender at a time; click a node for the full recipient and mail list.
+  - **Mail-flow graph** (default Graph view): from a sending IP or sending domain of the scan to the recipient addresses it mailed, with the number of mails per recipient; pick the sender from the list (busiest first); click a node for the full recipient and mail list.
   - Interactive attack graph rendered with PyVis and NetworkX in PyQt6 WebEngine (the "Full network" view).
-- **CTI Sharing & Reporting**:
-  - **OASIS STIX 2.1**: Bundles with `Indicator`, `ObservedData`, SCOs, and `Relationship` objects.
-  - **MISP 2.4 JSON**: Full event models with typed attributes (`ip-dst`, `domain`, `url`, `sha256`, `email-src`) and threat level categorizations.
-  - **DFIR Incident Reports**: Standalone HTML and professional PDF reports featuring Executive Summaries, Scored IOC tables, MITRE mappings, and Chain-of-Custody ledgers.
 
 ---
 
@@ -122,25 +117,11 @@ mailintel --help
 #    unreadable are skipped and listed with the reason
 mailintel scan ./tests/fixtures
 
-# 2. Scan, run live threat intelligence enrichment, and export STIX 2.1 bundle
-mailintel scan ./tests/fixtures --enrich --export stix --output ./exports/stix_bundle.json
+# 2. Scan and run live threat intelligence lookups on the indicators
+#    (results are shown for this run only; nothing is saved)
+mailintel scan ./tests/fixtures --enrich
 
-# 3. Scan and export MISP Event JSON
-mailintel scan ./tests/fixtures --export misp --output ./exports/misp_event.json
-
-# 4. Generate a standalone HTML incident report
-mailintel scan ./tests/fixtures --export html --output ./exports/incident_report.html
-
-# 5. Generate a formal PDF incident report with lead analyst signature
-mailintel scan ./tests/fixtures --export pdf --output ./exports/incident_report.pdf --analyst "Jane Doe (Lead DFIR)"
-
-# 6. Export all formats simultaneously (STIX, MISP, HTML, PDF, CSV)
-mailintel scan ./tests/fixtures --export all --output ./exports/
-
-# 7. Generate an incident report directly from an existing database
-mailintel report --format pdf --output ./final_report.pdf --analyst "SOC Lead"
-
-# 8. Run empirical evaluation harness (benchmark corpus, ROC/PR curves, ML baseline)
+# 3. Run empirical evaluation harness (benchmark corpus, ROC/PR curves, ML baseline)
 mailintel evaluate --size 100 --output ./evaluation/output
 ```
 
@@ -195,10 +176,9 @@ python main.py
 ```
 
 ### Dashboard Capabilities:
-- **Dash View**: Real-time KPI metrics, parsed email volume, severity badges, and defanged IOC tables with single-click details drawers.
-- **Cases View**: Evidence management, case creation, closure, analyst case logs, and one-click export (STIX 2.1, MISP, HTML, PDF).
-- **Intel View**: Live feed status, enrichment inspection, and active MITRE ATT&CK technique tags.
-- **Graph View**: Interactive multi-entity network graph linking emails, senders, domains, IPs, URLs, and attachments.
+- **Dash View**: KPI cards for the current scan, the IOC table with IOC risk and mail risk (HIGH / LOW), and the full mail an indicator came from. **Clean All** drops the scan.
+- **Graph View**: Sending IP / domain → recipients with mail counts, or the multi-entity network graph linking emails, senders, domains, IPs, URLs, and attachments.
+- **Intel View**: Live feed status, lookups made in this scan, and active MITRE ATT&CK technique tags.
 - **Config View**: Secure API key management (`keyring`), whitelist configuration, and score factor tuning.
 
 ---
@@ -212,15 +192,15 @@ Run MailIntel headlessly inside an isolated container:
 docker build -t mailintel:latest .
 
 # Run CLI analysis on a mounted directory of .eml samples
-docker run --rm -v $(pwd)/tests/fixtures:/workspace/samples -v $(pwd)/exports:/reports \
-    mailintel:latest scan /workspace/samples --export stix --output /reports/stix_bundle.json
+docker run --rm -v $(pwd)/tests/fixtures:/workspace/samples \
+    mailintel:latest scan /workspace/samples
 ```
 
 ---
 
 ## 🧪 Testing & Code Quality
 
-MailIntel maintains comprehensive test coverage across all forensic, parsing, scoring, correlation, and export engines.
+MailIntel maintains comprehensive test coverage across all forensic, parsing, scoring and correlation engines.
 
 ```bash
 # Run the complete test suite
@@ -240,20 +220,19 @@ mypy core cli
 ```
 mailintel/
 ├── app/                      # PyQt6 desktop UI
-│   ├── dashboard.py          # Main window: Dash, Mails, Cases, Graph, Intel and Config pages
+│   ├── dashboard.py          # Main window: Dash, Graph, Intel and Config pages
 │   ├── graph_view.py         # Locked-down web page that shows the attack graph
-│   ├── workers.py            # Background QThread scan / enrichment / export workers
+│   ├── workers.py            # Background QThread scan / enrichment workers
 │   └── theme.py              # Dark theme (QSS)
-├── cli/                      # Typer CLI: `mailintel scan | report | evaluate`
+├── cli/                      # Typer CLI: `mailintel scan | evaluate`
 ├── core/
 │   ├── correlation/          # Campaign clustering & NetworkX graph engine
-│   ├── enrichment/           # VirusTotal, AbuseIPDB, abuse.ch, OTX, RDAP + cache and rate limiting
-│   ├── export/               # STIX 2.1, MISP 2.4, HTML and ReportLab PDF exporters
+│   ├── enrichment/           # VirusTotal, AbuseIPDB, abuse.ch, OTX, RDAP + rate limiting
 │   ├── ioc/                  # Extractors, normalisation, defanging, whitelist, per-mail flags
 │   ├── mapping/              # MITRE ATT&CK technique mapper
 │   ├── parser/               # EML parser, MIME decoding, headers, attachment hashing
 │   ├── scoring/              # Explainable 0-100 risk scoring (per indicator and per mail)
-│   └── storage/              # SQLite (WAL), schema + migrations, ingest, folder scan, CSV export
+│   └── scan.py               # Folder scan into an in-memory ScanSession (nothing stored)
 ├── evaluation/               # Evaluation and benchmarking harness (extraction, scoring, ML baseline)
 ├── data/                     # Editable configuration; datasets stay local (see data/DATASETS.md)
 │   ├── scoring_weights.yaml  # Risk-score weights, changeable without code changes

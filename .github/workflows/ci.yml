@@ -41,7 +41,7 @@ jobs:
         run: |
           python -m pip install --upgrade pip setuptools wheel
           pip install -e ".[dev]"
-          pip install stix2 typer rich reportlab pyvis networkx scikit-learn
+          pip install typer rich pyvis networkx scikit-learn
 
       - name: Run Ruff Linter
         run: |

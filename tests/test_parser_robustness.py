@@ -7,8 +7,7 @@ from __future__ import annotations
 
 from core.parser import eml_parser
 from core.parser.eml_parser import parse_eml_bytes
-from core.storage.database import Database
-from core.storage.ingest import ingest_parsed_email
+from core.scan import ScanSession
 
 # Header seen in real spam (Exim rewrite); the stdlib raises
 # AttributeError: 'Group' object has no attribute 'local_part' when it is read.
@@ -42,13 +41,13 @@ class TestUnparseableHeaders:
         assert parsed.headers.subject == "Dear friend"
         assert parsed.headers.cc
 
-    def test_message_with_such_a_header_can_be_ingested(self) -> None:
-        db = Database(":memory:")
+    def test_message_with_such_a_header_can_be_scanned(self) -> None:
+        session = ScanSession()
         parsed = parse_eml_bytes(_mail(UNLISTED))
         parsed.file_sha256 = "ab" * 32
-        ingest_parsed_email(parsed, db)
-        assert db.get_email_count() == 1
-        assert db.get_all_emails()[0]["subject"] == "Dear friend"
+        session.add_mail(parsed)
+        assert session.mail_count == 1
+        assert session.mails[0]["subject"] == "Dear friend"
 
     def test_raw_header_fallback_unfolds_lines(self) -> None:
         raw = _mail(b"To: undisclosed:;\r\n (folded junk)@x.y\r\n")

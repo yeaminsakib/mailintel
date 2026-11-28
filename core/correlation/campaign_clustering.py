@@ -150,7 +150,7 @@ class CampaignClusterer:
         Parameters
         ----------
         emails : list[dict[str, Any]]
-            Email records from SQLite (id, headers_json, first_hop_ip, filename, etc.).
+            Mail records of the scan (id, headers_json, first_hop_ip, filename, etc.).
         email_iocs_map : dict[int, list[dict[str, Any]]] | None
             Mapping from email_id to list of IOC records linked to that email.
 

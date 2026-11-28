@@ -9,8 +9,7 @@ Tests cover:
 - abuse.ch (URLhaus, ThreatFox, MalwareBazaar) routing and normalization
 - AlienVault OTX pulse-based scoring
 - RDAP domain age scoring
-- Enrichment cache (TTL, expiry)
-- EnrichmentManager orchestration (cache → network → DB write)
+- EnrichmentManager orchestration (earlier lookup in the session → network → session)
 - Rate limiter token bucket
 - API key management (keyring)
 """
@@ -25,7 +24,6 @@ import responses
 
 from core.enrichment.abusech import AbuseCHProvider
 from core.enrichment.abuseipdb import AbuseIPDBProvider
-from core.enrichment.cache import EnrichmentCache
 from core.enrichment.keys import get_api_key, set_api_key
 from core.enrichment.manager import EnrichmentManager
 from core.enrichment.models import EnrichmentResult
@@ -33,16 +31,16 @@ from core.enrichment.otx import OTXProvider
 from core.enrichment.rate_limiter import RateLimiter
 from core.enrichment.rdap import RDAPProvider
 from core.enrichment.virustotal import VirusTotalProvider
-from core.storage.database import Database
+from core.scan import ScanSession
 
 # ---------------------------------------------------------------------------
 # Fixtures
 # ---------------------------------------------------------------------------
 
 @pytest.fixture
-def db() -> Database:
-    """Return a fresh in-memory database for each test."""
-    return Database(":memory:")
+def session() -> ScanSession:
+    """An empty scan session; lookups are kept here (nothing is stored on disk)."""
+    return ScanSession()
 
 
 # ---------------------------------------------------------------------------
@@ -577,62 +575,13 @@ class TestBackoffAndErrors:
 
 
 # ---------------------------------------------------------------------------
-# Enrichment Cache
-# ---------------------------------------------------------------------------
-
-class TestEnrichmentCache:
-    def test_cache_hit(self, db: Database) -> None:
-        cache = EnrichmentCache(db, ttl=timedelta(hours=1))
-        ioc_id = db.upsert_ioc("ipv4", "9.9.9.9")
-        result = EnrichmentResult(
-            provider="virustotal",
-            verdict="malicious",
-            score=80.0,
-            tags=["trojan"],
-        )
-        cache.put(ioc_id, result)
-        cached = cache.get(ioc_id, "virustotal")
-        assert cached is not None
-        assert cached.verdict == "malicious"
-        assert cached.cached is True
-        assert cached.score == 80.0
-
-    def test_cache_miss(self, db: Database) -> None:
-        cache = EnrichmentCache(db)
-        ioc_id = db.upsert_ioc("ipv4", "8.8.8.8")
-        assert cache.get(ioc_id, "virustotal") is None
-
-    def test_cache_expiry(self, db: Database) -> None:
-        # TTL of 0 seconds means everything is expired immediately
-        cache = EnrichmentCache(db, ttl=timedelta(seconds=0))
-        ioc_id = db.upsert_ioc("ipv4", "7.7.7.7")
-        result = EnrichmentResult(provider="virustotal", verdict="clean")
-        cache.put(ioc_id, result)
-        # Should be expired immediately
-        time.sleep(0.01)
-        cached = cache.get(ioc_id, "virustotal")
-        assert cached is None
-
-    def test_cache_different_providers(self, db: Database) -> None:
-        cache = EnrichmentCache(db, ttl=timedelta(hours=1))
-        ioc_id = db.upsert_ioc("ipv4", "6.6.6.6")
-        r1 = EnrichmentResult(provider="virustotal", verdict="clean")
-        r2 = EnrichmentResult(provider="abuseipdb", verdict="malicious")
-        cache.put(ioc_id, r1)
-        cache.put(ioc_id, r2)
-        assert cache.get(ioc_id, "virustotal") is not None
-        assert cache.get(ioc_id, "abuseipdb") is not None
-        assert cache.get(ioc_id, "otx") is None
-
-
-# ---------------------------------------------------------------------------
 # EnrichmentManager
 # ---------------------------------------------------------------------------
 
 class TestEnrichmentManager:
     @responses.activate
-    def test_manager_caches_result(self, db: Database) -> None:
-        """Manager should cache a successful result and return it on second call."""
+    def test_manager_keeps_result_in_the_session(self, session: ScanSession) -> None:
+        """A successful lookup is kept in the session and reused on the second call."""
         responses.add(
             responses.GET,
             "https://api.abuseipdb.com/api/v2/check",
@@ -652,37 +601,54 @@ class TestEnrichmentManager:
             status=200,
         )
 
-        ioc_id = db.upsert_ioc("ipv4", "1.2.3.4")
+        ioc_id = 1
 
         # Patch get_api_key to return a fake key for abuseipdb
         with patch("core.enrichment.manager.get_api_key", return_value="fake-key"):
-            manager = EnrichmentManager(db, providers=["abuseipdb"])
+            manager = EnrichmentManager(session, providers=["abuseipdb"])
             results1 = manager.enrich_ioc(ioc_id, "ipv4", "1.2.3.4")
             assert len(results1) == 1
             assert results1[0].success
             assert not results1[0].cached
+            rows = session.enrichments_for(ioc_id)
+            assert [r["provider"] for r in rows] == ["abuseipdb"] and rows[0]["raw"]
 
-            # Second call should hit the cache
+            # Second call reuses the session's lookup (no new request)
             results2 = manager.enrich_ioc(ioc_id, "ipv4", "1.2.3.4")
             assert len(results2) == 1
-            assert results2[0].cached
+            assert results2[0].cached and results2[0].verdict == results1[0].verdict
+            assert len(responses.calls) == 1
 
-    def test_manager_skips_unsupported_types(self, db: Database) -> None:
+            # force_refresh asks again
+            manager.enrich_ioc(ioc_id, "ipv4", "1.2.3.4", force_refresh=True)
+            assert len(responses.calls) == 2
+
+    @responses.activate
+    def test_manager_without_a_session_keeps_nothing(self) -> None:
+        responses.add(responses.GET, "https://api.abuseipdb.com/api/v2/check",
+                      json={"data": {"abuseConfidenceScore": 0, "totalReports": 0}}, status=200)
+        with patch("core.enrichment.manager.get_api_key", return_value="fake-key"):
+            manager = EnrichmentManager(providers=["abuseipdb"])
+            manager.enrich_ioc(1, "ipv4", "1.2.3.4")
+            manager.enrich_ioc(1, "ipv4", "1.2.3.4")
+        assert len(responses.calls) == 2
+        assert manager.enrich_all_iocs() == {}
+
+    def test_manager_skips_unsupported_types(self, session: ScanSession) -> None:
         """Manager should skip providers that don't support the IOC type."""
         with patch("core.enrichment.manager.get_api_key", return_value="fake-key"):
-            manager = EnrichmentManager(db, providers=["abuseipdb"])
-            ioc_id = db.upsert_ioc("url", "http://test.com")
-            results = manager.enrich_ioc(ioc_id, "url", "http://test.com")
+            manager = EnrichmentManager(session, providers=["abuseipdb"])
+            results = manager.enrich_ioc(1, "url", "http://test.com")
             # AbuseIPDB only supports ipv4/ipv6, should return empty
             assert len(results) == 0
 
-    def test_manager_test_provider(self, db: Database) -> None:
+    def test_manager_test_provider(self) -> None:
         with patch("core.enrichment.manager.get_api_key", return_value=None):
-            manager = EnrichmentManager(db, providers=["rdap"])
+            manager = EnrichmentManager(providers=["rdap"])
             assert "rdap" in manager.get_enabled_providers()
 
-    def test_manager_unknown_provider(self, db: Database) -> None:
-        ok, msg = EnrichmentManager(db, providers=[]).test_provider("nonexistent")
+    def test_manager_unknown_provider(self) -> None:
+        ok, msg = EnrichmentManager(providers=[]).test_provider("nonexistent")
         assert not ok
         assert "not configured" in msg
 

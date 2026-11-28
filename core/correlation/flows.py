@@ -143,7 +143,7 @@ def recipients_of(headers: dict[str, Any]) -> list[str]:
 
 
 def sender_key(email: dict[str, Any], mode: str) -> str | None:
-    """The sending IP or the sending domain of a stored mail, or ``None`` if unknown."""
+    """The sending IP or the sending domain of a mail, or ``None`` if unknown."""
     if mode == "ip":
         ip = str(email.get("first_hop_ip") or "").strip()
         return ip or None
@@ -158,7 +158,7 @@ def sender_key(email: dict[str, Any], mode: str) -> str | None:
 
 
 def build_flows(emails: list[dict[str, Any]], mode: str) -> FlowSummary:
-    """Group stored mails by sender and count mails per recipient."""
+    """Group mails by sender and count mails per recipient."""
     if mode not in MODES:
         raise ValueError(f"unknown flow mode: {mode!r} (use one of {MODES})")
     by_key: dict[str, SenderFlow] = {}

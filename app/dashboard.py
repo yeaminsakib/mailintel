@@ -2,13 +2,14 @@
 app/dashboard.py
 MailIntel - Threat Intelligence & DFIR Dashboard
 
-Wires the PyQt6 dashboard to real SQLite database data and core intelligence engines:
-- Dash page: KPI cards from SQLite, IOC table with type filter, severity badges
-  from risk score, details drawer showing score breakdown and enrichment results,
-  and right-click "copy defanged IOC" and "re-enrich".
-- Cases page: Real cases from SQLite with create, close, and analyst notes.
+Shows one scan held in memory (:class:`core.scan.ScanSession`); nothing is
+stored on disk, so a new scan replaces it and closing the app drops it.
+- Dash page: KPI cards, IOC table with type filter, IOC / mail risk, the mail an
+  indicator came from, and right-click "copy defanged IOC", "re-enrich" and
+  "delete from this scan".
+- Graph page: sending IP / domain -> recipients, or the older entity network.
 - Intel page: Real enrichment status (VirusTotal, AbuseIPDB, OTX, URLhaus, RDAP)
-  and real ATT&CK techniques seen across the corpus.
+  and ATT&CK techniques seen in the scanned mails.
 - Config page: API keys management via keyring, live whitelist editor, and
   scoring weights editor.
 """
@@ -32,13 +33,11 @@ from PyQt6.QtWidgets import (
     QComboBox,
     QDialog,
     QDialogButtonBox,
-    QFileDialog,
     QFormLayout,
     QFrame,
     QGridLayout,
     QHBoxLayout,
     QHeaderView,
-    QInputDialog,
     QLabel,
     QLineEdit,
     QMainWindow,
@@ -53,8 +52,6 @@ from PyQt6.QtWidgets import (
     QStackedWidget,
     QTableWidget,
     QTableWidgetItem,
-    QTabWidget,
-    QTextEdit,
     QVBoxLayout,
     QWidget,
 )
@@ -86,19 +83,17 @@ from core.enrichment.keys import get_api_key, set_api_key
 from core.enrichment.otx import OTXProvider
 from core.enrichment.rdap import RDAPProvider
 from core.enrichment.virustotal import VirusTotalProvider
-from core.export import MispExporter, ReportExporter, StixExporter
 from core.ioc.defang import defang
 from core.ioc.flags import describe_flags
 from core.mapping.mitre_attack import MitreMapper
-from core.scoring.mail_score import score_emails, score_stored_email
+from core.scan import ScanSession
+from core.scoring.mail_score import score_emails, score_session_mail
 from core.scoring.risk_score import RiskScorer
-from core.storage.database import CASE_PRIORITIES, CASE_STATUSES, Database, case_code
 
 logger = logging.getLogger(__name__)
 
 # Paths resolved relative to project root
 _PROJECT_ROOT: Path = Path(__file__).resolve().parent.parent
-_DB_PATH: Path = _PROJECT_ROOT / "mailintel.db"
 _DATA_DIR: Path = _PROJECT_ROOT / "data"
 _WHITELIST_PATH: Path = _DATA_DIR / "whitelist.yaml"
 _WEIGHTS_PATH: Path = _DATA_DIR / "scoring_weights.yaml"
@@ -107,8 +102,10 @@ _WEIGHTS_PATH: Path = _DATA_DIR / "scoring_weights.yaml"
 #: A mail is "HIGH RISK" from this score on (same line as the HIGH / CRITICAL severities).
 MAIL_HIGH_RISK_SCORE: float = 50.0
 
-#: Rows shown in the Dashboard indicator table (the counters always cover the whole load).
+#: Rows shown in the Dashboard indicator table (the counters always cover the whole scan).
 DASH_TABLE_LIMIT: int = 300
+
+NO_SCAN_TEXT = "Nothing scanned yet - use \u201cSelect .eml Folder & Analyze\u201d on the Dashboard."
 
 NOTHING_LOADED_TEXT = "Nothing loaded - click \u201cSelect .eml Folder & Analyze\u201d to load mails"
 
@@ -117,35 +114,18 @@ MAIL_VIEW_HINT = (
     "Received chain, why it scored as it did, its indicators, attachments and body text."
 )
 
-#: Mails read for the Graph page's mail-flow views when "All scans" is chosen (the most recent ones).
-FLOW_MAX_EMAILS: int = 5000
-
 #: The old entity-network view stays small enough to read: newest mails and entities kept.
 NETWORK_MAX_EMAILS: int = 200
 NETWORK_MAX_NODES: int = 150
 
-#: Graph "Scan" box value meaning every stored mail (load ids start at 1).
-ALL_SCANS: int = 0
+#: Page indexes of the navigation (order of the pages in the stacked widget).
+PAGE_DASH, PAGE_GRAPH, PAGE_INTEL, PAGE_CONFIG = 0, 1, 2, 3
 
 #: Graph page views: (label, key).  "network" is the original entity graph.
 GRAPH_VIEW_CHOICES: list[tuple[str, str]] = [
     ("IP  →  Recipients", "ip"),
     ("Domain  →  Recipients", "domain"),
     ("Full network (old view)", "network"),
-]
-
-#: Maximum mails shown in the mail list (the most recent matches; the label says how many exist).
-MAIL_PAGE_SIZE: int = 500
-
-#: Mail-list filter choices: (label, key of ``core.storage.database.MAIL_FLAG_FILTERS``)
-MAIL_FILTER_CHOICES: list[tuple[str, str]] = [
-    ("All mails", "all"),
-    ("Reply-To differs from From", "reply_to_mismatch"),
-    ("Return-Path differs from From", "return_path_mismatch"),
-    ("Display name shows another address", "display_name_spoof"),
-    ("SPF / DKIM / DMARC failed", "auth_failure"),
-    ("Has attachment", "has_attachment"),
-    ("Lure wording in subject", "lure_subject"),
 ]
 
 
@@ -197,115 +177,6 @@ class RiskBadge(QLabel):
         """)
 
 
-#: How each case status is shown, and its colour.
-STATUS_TEXT: dict[str, str] = {
-    "open": "Open", "in_progress": "In progress", "closed": "Closed", "archived": "Archived",
-}
-STATUS_COLOR: dict[str, str] = {
-    "open": "#00f0ff", "in_progress": "#f59e0b", "closed": "#10b981", "archived": "#64748b",
-}
-PRIORITY_COLOR: dict[str, str] = {
-    "low": "#10b981", "medium": "#eab308", "high": "#f97316", "critical": "#ef4444",
-}
-
-
-def local_time(value: Any) -> str:
-    """Stored UTC ISO time -> local ``YYYY-MM-DD HH:MM`` (``""`` when empty)."""
-    if not value:
-        return ""
-    try:
-        return datetime.fromisoformat(str(value)).astimezone().strftime("%Y-%m-%d %H:%M")
-    except ValueError:
-        return str(value)[:16].replace("T", " ")
-
-
-class CreateCaseDialog(QDialog):
-    """Create a case, or edit one when *case* is given. *defaults* pre-fill a new case."""
-
-    def __init__(
-        self,
-        parent: QWidget | None = None,
-        case: dict[str, Any] | None = None,
-        defaults: dict[str, Any] | None = None,
-    ) -> None:
-        super().__init__(parent)
-        self.case = case
-        values: dict[str, Any] = {"title": "", "priority": "high", "description": "", "notes": "",
-                                  "status": "open", **(defaults or {}), **(case or {})}
-        self.setWindowTitle(f"Edit Case {case_code(case['id'])}" if case else "Create Investigation Case")
-        self.setMinimumSize(540, 460)
-        self.setStyleSheet("background-color: #1a1d24; color: #e2e8f0;")
-
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(20, 20, 20, 20)
-        layout.setSpacing(14)
-
-        form = QFormLayout()
-        form.setSpacing(10)
-
-        id_text = case_code(case["id"]) if case else "given when the case is saved"
-        self.case_id_label = QLabel(id_text)
-        self.case_id_label.setStyleSheet("font-family: Consolas; color: #00f0ff; font-weight: 700;")
-        form.addRow("Case ID:", self.case_id_label)
-
-        self.title_input = QLineEdit(str(values["title"]))
-        self.title_input.setObjectName("searchBar")
-        self.title_input.setPlaceholderText("e.g. Spear-phishing Campaign #2026-04")
-        form.addRow("Case Name*:", self.title_input)
-
-        self.status_combo = QComboBox()
-        for key in CASE_STATUSES:
-            self.status_combo.addItem(STATUS_TEXT[key], key)
-        self.status_combo.setCurrentIndex(max(0, self.status_combo.findData(values["status"])))
-        form.addRow("Status:", self.status_combo)
-
-        self.priority_combo = QComboBox()
-        self.priority_combo.addItems(list(CASE_PRIORITIES))
-        self.priority_combo.setCurrentText(str(values["priority"]))
-        form.addRow("Priority:", self.priority_combo)
-
-        created = local_time(case["created_at"]) if case else "now (when saved)"
-        self.created_label = QLabel(created)
-        self.created_label.setStyleSheet("color: #94a3b8;")
-        form.addRow("Created At:", self.created_label)
-
-        self.desc_input = QLineEdit(str(values["description"]))
-        self.desc_input.setObjectName("searchBar")
-        self.desc_input.setPlaceholderText("Brief scope or targeted department")
-        form.addRow("Description:", self.desc_input)
-
-        self.notes_input = QTextEdit()
-        self.notes_input.setAcceptRichText(False)
-        self.notes_input.setPlainText(str(values["notes"]))
-        self.notes_input.setPlaceholderText("Analyst notes, indicators or hypothesis...")
-        self.notes_input.setMinimumHeight(120)
-        form.addRow("Notes:", self.notes_input)
-
-        layout.addLayout(form)
-
-        button_box = QDialogButtonBox(
-            QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel
-        )
-        button_box.accepted.connect(self.validate_and_accept)
-        button_box.rejected.connect(self.reject)
-        layout.addWidget(button_box)
-
-    def validate_and_accept(self) -> None:
-        if not self.title_input.text().strip():
-            QMessageBox.warning(self, "Validation Error", "Case name is required.")
-            return
-        self.accept()
-
-    def get_data(self) -> dict[str, str]:
-        return {
-            "title": self.title_input.text().strip(),
-            "status": str(self.status_combo.currentData() or "open"),
-            "priority": self.priority_combo.currentText(),
-            "description": self.desc_input.text().strip(),
-            "notes": self.notes_input.toPlainText().strip(),
-        }
-
-
 # =============================================================================
 # MAIN DASHBOARD WINDOW
 # =============================================================================
@@ -313,13 +184,12 @@ class CreateCaseDialog(QDialog):
 class DashboardWindow(QMainWindow):
     """Main MailIntel Threat Intelligence Dashboard."""
 
-    def __init__(self, db_path: Path | str | None = None) -> None:
+    def __init__(self) -> None:
         super().__init__()
         self.setWindowTitle("MailIntel - Email DFIR Threat Intelligence Dashboard")
         self.resize(1380, 860)
         self.setMinimumSize(1100, 720)
 
-        self.db_path = str(db_path or _DB_PATH)
         self.scorer = RiskScorer()
         self.mitre_mapper = MitreMapper()
         self.clusterer = CampaignClusterer(risk_scorer=self.scorer)
@@ -328,13 +198,14 @@ class DashboardWindow(QMainWindow):
         # Files the last scan skipped or failed on (shown via "Files not ingested")
         self.last_scan_problems: list[dict[str, str]] = []
         self.last_scan_problems_total: int = 0
-        # The Dashboard shows one folder load at a time (None = nothing loaded).
-        self.current_load_id: int | None = None
-        self._hidden_ioc_ids: set[int] = set()            # "Delete from this load"
+        # The scan on screen, kept in memory only (None = nothing loaded).  Nothing is
+        # stored on disk: a new scan replaces it and closing the app drops it.
+        self.session: ScanSession | None = None
+        self._hidden_ioc_ids: set[int] = set()            # "Delete from this scan"
         self._load_score_cache: dict[int, dict[str, Any]] | None = None
         # ioc_id -> {"max": riskiest mail score, "high": high-risk mails, "total": mails}
         self._mail_risk_cache: dict[int, dict[str, Any]] | None = None
-        self._load_mail_scores: dict[int, float] = {}     # email_id -> mail score (current load)
+        self._load_mail_scores: dict[int, float] = {}     # mail id -> mail score (current scan)
 
         # Active worker references
         self._enrich_workers: list[EnrichWorker] = []
@@ -353,16 +224,8 @@ class DashboardWindow(QMainWindow):
         # Connect initial selection (Index 0: Dash)
         self.select_nav_button(0)
 
-        # Do NOT pre-load DB data on startup.
-        # Data will only show after the user selects an .eml folder and scans.
+        # Data only shows after the user selects an .eml folder and scans.
         self._clear_dash_to_empty_state()
-
-    # -------------------------------------------------------------------------
-    # DATABASE HELPER
-    # -------------------------------------------------------------------------
-    def get_db(self) -> Database:
-        """Create a fresh Database connection instance."""
-        return Database(self.db_path)
 
     # =========================================================================
     # LEFT SIDEBAR & NAVIGATION SYSTEM
@@ -396,14 +259,12 @@ class DashboardWindow(QMainWindow):
         divider.setStyleSheet("background-color: #2a3242; border: none;")
         sidebar_layout.addWidget(divider)
 
-        # 5 Navigation tool-buttons: Dash, Cases, Graph, Intel, Config
+        # Navigation tool-buttons: Dash, Graph, Intel, Config
         nav_definitions = [
-            ("⚡", "Dash", 0),
-            ("✉️", "Mails", 5),   # shown second; page index 5 keeps the others unchanged
-            ("📁", "Cases", 1),
-            ("🌐", "Graph", 2),
-            ("🛡️", "Intel", 3),
-            ("⚙️", "Config", 4),
+            ("⚡", "Dash", PAGE_DASH),
+            ("🌐", "Graph", PAGE_GRAPH),
+            ("🛡️", "Intel", PAGE_INTEL),
+            ("⚙️", "Config", PAGE_CONFIG),
         ]
 
         self.nav_buttons: list[QPushButton] = []
@@ -468,18 +329,14 @@ class DashboardWindow(QMainWindow):
             btn.setStyleSheet(active_style if is_active else inactive_style)
 
         # Trigger page-specific data refresh on tab switch
-        if selected_index == 0:
+        if selected_index == PAGE_DASH:
             self.load_dash_data()
-        elif selected_index == 1:
-            self.load_cases_data()
-        elif selected_index == 2:
+        elif selected_index == PAGE_GRAPH:
             self.load_graph_data()
-        elif selected_index == 3:
+        elif selected_index == PAGE_INTEL:
             self.load_intel_data()
-        elif selected_index == 4:
+        elif selected_index == PAGE_CONFIG:
             self.load_config_data()
-        elif selected_index == 5:
-            self.load_mails_data()
 
     # =========================================================================
     # CENTER STACKED WIDGET & PAGES
@@ -491,9 +348,6 @@ class DashboardWindow(QMainWindow):
         self.dash_page = self.create_dashboard_page()
         self.stacked_widget.addWidget(self.dash_page)
 
-        self.cases_page = self.create_cases_page()
-        self.stacked_widget.addWidget(self.cases_page)
-
         self.graph_page = self.create_graph_page()
         self.stacked_widget.addWidget(self.graph_page)
 
@@ -502,9 +356,6 @@ class DashboardWindow(QMainWindow):
 
         self.config_page = self.create_config_page()
         self.stacked_widget.addWidget(self.config_page)
-
-        self.mails_page = self.create_mails_page()      # page index 5
-        self.stacked_widget.addWidget(self.mails_page)
 
         self.main_layout.addWidget(self.stacked_widget)
 
@@ -564,10 +415,10 @@ class DashboardWindow(QMainWindow):
         self.kpi_cards: dict[str, QLabel] = {}
 
         kpi_defs = [
-            ("total_emails", "TOTAL EMAILS", "0", "Mails in this load", "#00f0ff"),
-            ("unique_iocs", "UNIQUE IOCS", "0", "Indicators in this load", "#38bdf8"),
-            ("high_risk", "HIGH-RISK MAILS", "0", "Mail score >= 50 in this load", "#ef4444"),
-            ("active_cases", "ACTIVE CASES", "0", "Open cases (all)", "#f59e0b"),
+            ("total_emails", "TOTAL EMAILS", "0", "Mails in this scan", "#00f0ff"),
+            ("unique_iocs", "UNIQUE IOCS", "0", "Indicators in this scan", "#38bdf8"),
+            ("high_risk", "HIGH-RISK MAILS", "0", "Mail score >= 50 in this scan", "#ef4444"),
+            ("sending_ips", "SENDING IPS", "0", "Different first external hops", "#f59e0b"),
         ]
 
         for key, title, def_val, subtext, accent in kpi_defs:
@@ -633,7 +484,7 @@ class DashboardWindow(QMainWindow):
         ])
         for column, tip in (
             (2, "Risk of the indicator itself (lookalike domain, threat-intel lookups, how often it appears)."),
-            (3, f"Risk of the mail(s) in this load that contain the indicator. HIGH RISK = at least one of "
+            (3, f"Risk of the mail(s) in this scan that contain the indicator. HIGH RISK = at least one of "
                 f"them scores {MAIL_HIGH_RISK_SCORE:.0f} or more out of 100. Click the row to see the mail."),
         ):
             self.ioc_table.horizontalHeaderItem(column).setToolTip(tip)
@@ -711,11 +562,11 @@ class DashboardWindow(QMainWindow):
         self.analyze_button.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
         btn_row.addWidget(self.analyze_button, 1)
 
-        # "Clean All" empties the Dashboard; stored mails stay in the database
+        # "Clean All" empties the Dashboard and drops the scan from memory
         self.clean_all_btn = QPushButton("🧹 Clean All")
         self.clean_all_btn.setFixedHeight(44)
         self.clean_all_btn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
-        self.clean_all_btn.setToolTip("Clear the Dashboard. Stored mails are kept (Mails and Graph pages).")
+        self.clean_all_btn.setToolTip("Clear the Dashboard and the Graph (nothing is stored on disk).")
         self.clean_all_btn.setEnabled(False)
         self.clean_all_btn.setStyleSheet("""
             QPushButton {
@@ -729,24 +580,8 @@ class DashboardWindow(QMainWindow):
         self.clean_all_btn.clicked.connect(self.clean_dashboard)
         btn_row.addWidget(self.clean_all_btn)
 
-        # "Add to Case" button — hidden until a scan completes
-        self.add_to_case_btn = QPushButton("📁 Add Scan Results to Case")
-        self.add_to_case_btn.setFixedHeight(44)
-        self.add_to_case_btn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
-        self.add_to_case_btn.setVisible(False)
-        self.add_to_case_btn.setStyleSheet("""
-            QPushButton {
-                background: rgba(16, 185, 129, 0.15); color: #10b981;
-                border: 1px solid #10b981; border-radius: 6px;
-                font-weight: 700; font-size: 12px; padding: 0 16px;
-            }
-            QPushButton:hover { background: #10b981; color: #0a0e17; }
-        """)
-        self.add_to_case_btn.clicked.connect(self.handle_add_scan_to_case)
-        btn_row.addWidget(self.add_to_case_btn)
-
         # "Scan issues" button - hidden unless the last scan skipped or failed files
-        self.scan_issues_btn = QPushButton("⚠ Files not ingested")
+        self.scan_issues_btn = QPushButton("⚠ Files not read")
         self.scan_issues_btn.setFixedHeight(44)
         self.scan_issues_btn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
         self.scan_issues_btn.setVisible(False)
@@ -813,40 +648,40 @@ class DashboardWindow(QMainWindow):
         self.record_count_label.setText("No data - select an .eml folder to begin analysis")
         self.load_info_label.setText(NOTHING_LOADED_TEXT)
         self.load_info_label.setToolTip("")
-        for key in ("total_emails", "unique_iocs", "high_risk"):
+        for key in ("total_emails", "unique_iocs", "high_risk", "sending_ips"):
             self.kpi_cards[key].setText("0")
         self.clean_all_btn.setEnabled(False)
-        self.add_to_case_btn.setVisible(False)
         self._show_mail_placeholder()
 
     # ------------------------------------------------------------------
-    # Current load: show / clean / remove one indicator
+    # Current scan: show / clean / remove one indicator
     # ------------------------------------------------------------------
-    def show_load(self, load_id: int | None) -> None:
-        """Show one folder load on the Dashboard (``None`` = empty Dashboard)."""
-        self.current_load_id = load_id
+    def show_scan(self, session: ScanSession | None) -> None:
+        """Show a finished scan (``None`` = empty Dashboard); it replaces the previous one."""
+        self.session = session
         self._hidden_ioc_ids = set()
         self._load_score_cache = None
         self._mail_risk_cache = None
-        self.load_dash_data()
+        self._load_mail_scores = {}
+        if session is not None:
+            self.hide_scan_progress(session.report.to_dict())
+        self.refresh_all_data()
 
     def clean_dashboard(self) -> None:
-        """"Clean All": empty the Dashboard. The mails stay stored in the database."""
-        had_load = self.current_load_id is not None
-        self.show_load(None)
-        if had_load:
-            self.statusBar().showMessage(
-                "Dashboard cleared. The mails are still stored (Mails and Graph pages).", 6000)
+        """"Clean All": empty the Dashboard and the Graph; the scan is dropped from memory."""
+        had_scan = self.session is not None
+        self.show_scan(None)
+        if had_scan:
+            self.statusBar().showMessage("Cleared. Nothing is stored - scan a folder again to see it.", 6000)
 
     def remove_ioc_from_load(self, ioc_id: int, value: str = "") -> None:
-        """Right-click "Delete": hide one indicator from this load (it stays in the database)."""
-        if self.current_load_id is None:
+        """Right-click "Delete": hide one indicator from the table of this scan."""
+        if self.session is None:
             return
         self._hidden_ioc_ids.add(int(ioc_id))
         self.load_dash_data()
         self._show_mail_placeholder()
-        self.statusBar().showMessage(
-            f"Removed {value or 'the indicator'} from this load (still stored in the database).", 6000)
+        self.statusBar().showMessage(f"Removed {value or 'the indicator'} from this scan.", 6000)
 
     def restore_removed_iocs(self) -> None:
         count = len(self._hidden_ioc_ids)
@@ -855,7 +690,7 @@ class DashboardWindow(QMainWindow):
         self.statusBar().showMessage(f"{count} removed indicator(s) shown again.", 4000)
 
     def delete_selected_ioc(self) -> None:
-        """Delete key on the table = "Delete from this load" for the selected row."""
+        """Delete key on the table = "Delete from this scan" for the selected row."""
         model = self.ioc_table.selectionModel()
         rows = model.selectedRows() if model else []
         if rows:
@@ -863,15 +698,15 @@ class DashboardWindow(QMainWindow):
             if data:
                 self.remove_ioc_from_load(data["id"], data["value"])
 
-    def _load_scores(self, db: Database) -> dict[int, dict[str, Any]]:
-        """Score every indicator of the current load once (cached until the load changes)."""
+    def _load_scores(self, session: ScanSession) -> dict[int, dict[str, Any]]:
+        """Score every indicator of the scan once (until the scan or a lookup changes)."""
         if self._load_score_cache is None:
             cache: dict[int, dict[str, Any]] = {}
-            for row in db.get_load_iocs(self.current_load_id):
-                enrichments = db.get_enrichments_for_ioc(row["id"])
+            for row in session.iocs.values():
+                enrichments = session.enrichments_for(row["id"])
                 result = self.scorer.score_ioc(
                     ioc_type=row["type"], ioc_value=row["value"],
-                    enrichment_results=enrichments, frequency=int(row["load_frequency"] or 1),
+                    enrichment_results=enrichments, frequency=int(row["frequency"] or 1),
                 )
                 cache[int(row["id"])] = {
                     "score": result.score, "breakdown": result.breakdown,
@@ -880,14 +715,13 @@ class DashboardWindow(QMainWindow):
             self._load_score_cache = cache
         return self._load_score_cache
 
-    def _load_mail_risk(self, db: Database) -> dict[int, dict[str, Any]]:
-        """Score every mail of the current load once; per indicator keep its riskiest mail."""
+    def _load_mail_risk(self, session: ScanSession) -> dict[int, dict[str, Any]]:
+        """Score every mail of the scan once; per indicator keep its riskiest mail."""
         if self._mail_risk_cache is None:
-            mails = db.get_load_emails(self.current_load_id)
-            mail_scores = {eid: result.score for eid, result in score_emails(self.scorer, db, mails).items()}
+            mail_scores = {eid: r.score for eid, r in score_emails(self.scorer, session, session.mails).items()}
             self._load_mail_scores = mail_scores
             risk: dict[int, dict[str, Any]] = {}
-            for ioc_id, email_ids in db.get_load_ioc_email_map(self.current_load_id).items():
+            for ioc_id, email_ids in session.ioc_mail_map().items():
                 scores = [mail_scores.get(e, 0.0) for e in email_ids]
                 risk[ioc_id] = {
                     "max": max(scores, default=0.0),
@@ -898,63 +732,58 @@ class DashboardWindow(QMainWindow):
         return self._mail_risk_cache
 
     @staticmethod
-    def _load_description(load: dict[str, Any], emails: int) -> str:
+    def _scan_description(session: ScanSession) -> str:
         try:
-            when = datetime.fromisoformat(load["started_at"]).astimezone().strftime("%Y-%m-%d %H:%M")
+            when = datetime.fromisoformat(session.started_at).astimezone().strftime("%Y-%m-%d %H:%M")
         except (TypeError, ValueError):
-            when = str(load.get("started_at", ""))[:16]
-        folder = Path(str(load.get("folder") or "?")).name or str(load.get("folder"))
-        text = (f"Loaded {when}  -  {emails:,} mail(s) from {folder}  "
-                f"({load.get('emails_new', 0)} new, {load.get('emails_duplicate', 0)} already stored)")
-        if load.get("cancelled"):
+            when = session.started_at[:16]
+        folder = Path(session.folder or "?").name or session.folder
+        report = session.report
+        text = f"Scanned {when}  -  {session.mail_count:,} mail(s) from {folder}"
+        if report.duplicates:
+            text += f"  ({report.duplicates} duplicate file(s) skipped)"
+        if report.cancelled:
             text += "  -  scan was cancelled"
         return text
 
     def load_dash_data(self) -> None:
-        """Fill the table and counters from the current load only (nothing loaded = empty)."""
-        db = self.get_db()
-        try:
-            self.kpi_cards["active_cases"].setText(str(db.get_case_stats().get("open", 0)))
-            load = db.get_load(self.current_load_id) if self.current_load_id is not None else None
-            if load is None:
-                self.current_load_id = None
-                self._clear_dash_to_empty_state()
-                return
+        """Fill the table and counters from the scan in memory (nothing scanned = empty)."""
+        session = self.session
+        if session is None:
+            self._clear_dash_to_empty_state()
+            return
 
-            scores = self._load_scores(db)
-            mail_risk = self._load_mail_risk(db)
-            raw_type = self.type_filter.currentText()
-            type_filter = "" if raw_type == "All Types" else raw_type.lower().replace(" ", "_")
-            # "All Types" leaves URLs out of the table (they have their own filter)
-            filters: dict[str, Any] = {
-                "ioc_type": type_filter,
-                "search": self.search_bar.text(),
-                "exclude_types": ["url"] if not type_filter else None,
-                "exclude_ids": self._hidden_ioc_ids,
-            }
-            rows = db.get_load_iocs(self.current_load_id, limit=DASH_TABLE_LIMIT, **filters)
-            matching = len(db.get_load_iocs(self.current_load_id, **filters))
-            self.populate_ioc_table(rows, scores, mail_risk)
+        scores = self._load_scores(session)
+        mail_risk = self._load_mail_risk(session)
+        raw_type = self.type_filter.currentText()
+        type_filter = "" if raw_type == "All Types" else raw_type.lower().replace(" ", "_")
+        # "All Types" leaves URLs out of the table (they have their own filter)
+        matching = session.find_iocs(
+            ioc_type=type_filter,
+            search=self.search_bar.text(),
+            exclude_types=["url"] if not type_filter else None,
+            exclude_ids=self._hidden_ioc_ids,
+        )
+        rows = matching[:DASH_TABLE_LIMIT]
+        self.populate_ioc_table(rows, scores, mail_risk)
 
-            visible = [i for i in scores if i not in self._hidden_ioc_ids]
-            emails = db.get_load_email_count(self.current_load_id)
-            self.kpi_cards["total_emails"].setText(f"{emails:,}")
-            self.kpi_cards["unique_iocs"].setText(f"{len(visible):,}")
-            high_mails = sum(1 for x in self._load_mail_scores.values() if x >= MAIL_HIGH_RISK_SCORE)
-            self.kpi_cards["high_risk"].setText(f"{high_mails:,}")
+        visible = [i for i in scores if i not in self._hidden_ioc_ids]
+        self.kpi_cards["total_emails"].setText(f"{session.mail_count:,}")
+        self.kpi_cards["unique_iocs"].setText(f"{len(visible):,}")
+        high_mails = sum(1 for x in self._load_mail_scores.values() if x >= MAIL_HIGH_RISK_SCORE)
+        self.kpi_cards["high_risk"].setText(f"{high_mails:,}")
+        sending = {m["first_hop_ip"] for m in session.mails if m.get("first_hop_ip")}
+        self.kpi_cards["sending_ips"].setText(f"{len(sending):,}")
 
-            label = f"Showing {len(rows):,} of {matching:,} IOCs in this load"
-            if not type_filter:
-                label += " (URLs: pick the URL filter)"
-            if self._hidden_ioc_ids:
-                label += f"  ({len(self._hidden_ioc_ids)} removed)"
-            self.record_count_label.setText(label)
-            self.load_info_label.setText(self._load_description(load, emails))
-            self.load_info_label.setToolTip(str(load.get("folder") or ""))
-            self.clean_all_btn.setEnabled(True)
-            self.add_to_case_btn.setVisible(emails > 0)
-        finally:
-            db.close()
+        label = f"Showing {len(rows):,} of {len(matching):,} IOCs in this scan"
+        if not type_filter:
+            label += " (URLs: pick the URL filter)"
+        if self._hidden_ioc_ids:
+            label += f"  ({len(self._hidden_ioc_ids)} removed)"
+        self.record_count_label.setText(label)
+        self.load_info_label.setText(self._scan_description(session))
+        self.load_info_label.setToolTip(session.folder)
+        self.clean_all_btn.setEnabled(True)
 
     def populate_ioc_table(
         self,
@@ -971,7 +800,7 @@ class DashboardWindow(QMainWindow):
         for row_idx, ioc in enumerate(iocs):
             info = scores.get(int(ioc["id"])) or {"score": 0.0, "breakdown": [], "behaviour_tags": [],
                                                   "enrichments": []}
-            freq = int(ioc.get("load_frequency") or ioc.get("frequency") or 1)
+            freq = int(ioc.get("frequency") or 1)
             last_seen = str(ioc.get("last_seen", ""))[:19]
             score = float(info["score"])
             risk = mail_risk.get(int(ioc["id"])) or {"max": 0.0, "high": 0, "total": 0}
@@ -1011,13 +840,13 @@ class DashboardWindow(QMainWindow):
             risk_item.setToolTip(
                 f"Riskiest mail containing it scores {risk['max']:.0f}/100 "
                 f"(HIGH RISK from {MAIL_HIGH_RISK_SCORE:.0f}). "
-                f"{risk['high']} of {risk['total']} mail(s) in this load are high risk.")
+                f"{risk['high']} of {risk['total']} mail(s) in this scan are high risk.")
             self.ioc_table.setItem(row_idx, 3, risk_item)
 
             freq_item = QTableWidgetItem(f"{freq}×")
             freq_item.setFont(QFont("Consolas", 9))
             freq_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-            freq_item.setToolTip(f"Found in {freq} mail(s) of this load")
+            freq_item.setToolTip(f"Found in {freq} mail(s) of this scan")
             self.ioc_table.setItem(row_idx, 4, freq_item)
 
             seen_item = QTableWidgetItem(last_seen.replace("T", " "))
@@ -1035,7 +864,7 @@ class DashboardWindow(QMainWindow):
     # Right side: the mail an indicator came from
     # ------------------------------------------------------------------
     def on_ioc_table_selection_changed(self) -> None:
-        """Clicking an indicator opens the mail(s) of this load that contain it."""
+        """Clicking an indicator opens the mail(s) of this scan that contain it."""
         model = self.ioc_table.selectionModel()
         rows = model.selectedRows() if model else []
         if not rows:
@@ -1115,14 +944,10 @@ class DashboardWindow(QMainWindow):
         return table
 
     def show_mails_for_ioc(self, ioc: dict[str, Any]) -> None:
-        """Right side: the mail(s) of the current load that contain *ioc*."""
-        if self.current_load_id is None:
+        """Right side: the mail(s) of the current scan that contain *ioc*."""
+        if self.session is None:
             return
-        db = self.get_db()
-        try:
-            mails = db.get_load_emails_for_ioc(self.current_load_id, int(ioc["id"]))
-        finally:
-            db.close()
+        mails = self.session.mails_for_ioc(int(ioc["id"]))
         self._mail_view_ioc = ioc
         self._mail_view_mails = mails
         self._clear_mail_view()
@@ -1131,11 +956,11 @@ class DashboardWindow(QMainWindow):
             f"{ioc['type'].upper()}   {ioc['value']}",
             "color: #00f0ff; font-size: 13px; font-weight: 700; font-family: Consolas, monospace;"))
         if not mails:
-            self.drawer_content_layout.addWidget(self._mail_label("No mail of this load contains this indicator."))
+            self.drawer_content_layout.addWidget(self._mail_label("No mail of this scan contains this indicator."))
             self.drawer_content_layout.addStretch()
             return
         self.drawer_content_layout.addWidget(self._mail_heading(
-            f"FOUND IN {len(mails)} MAIL(S) OF THIS LOAD" + ("  -  pick one:" if len(mails) > 1 else "")))
+            f"FOUND IN {len(mails)} MAIL(S) OF THIS SCAN" + ("  -  pick one:" if len(mails) > 1 else "")))
         self.mail_selector = QComboBox()
         self.mail_selector.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.mail_selector.setMinimumContentsLength(12)
@@ -1153,14 +978,9 @@ class DashboardWindow(QMainWindow):
         self.drawer_content_layout.addStretch()
         self._render_mail(mails[0])
 
-    def _render_mail(self, mail: dict[str, Any], layout: QVBoxLayout | None = None,
-                     case_actions: bool = True) -> None:
-        """Full view of one stored mail (all text shown as plain text).
-
-        *layout* defaults to the Dashboard mail view; *case_actions* adds the
-        "Create case from this mail" / "Add to existing case" buttons.
-        """
-        target = layout if layout is not None else self.mail_body_layout
+    def _render_mail(self, mail: dict[str, Any]) -> None:
+        """Full view of one mail of the scan (all text shown as plain text)."""
+        target = self.mail_body_layout
         self._delete_layout(target)
         add = target.addWidget
 
@@ -1175,15 +995,12 @@ class DashboardWindow(QMainWindow):
         auth = loads(mail.get("auth_json"), {})
         hops = loads(mail.get("received_json"), [])
 
-        db = self.get_db()
-        try:
-            iocs = db.get_iocs_for_email(int(mail["id"]))
-            attachments = db.get_attachments_for_email(int(mail["id"]))
-            enrichments = {int(i["id"]): db.get_enrichments_for_ioc(int(i["id"])) for i in iocs}
-            in_cases = db.get_cases_for_email(int(mail["id"]))
-        finally:
-            db.close()
-        result = score_stored_email(self.scorer, mail, iocs, attachments, enrichments)
+        session = self.session
+        if session is None:
+            return
+        iocs = session.iocs_for_mail(int(mail["id"]))
+        attachments = session.attachments_for(int(mail["id"]))
+        result = score_session_mail(self.scorer, session, mail)
 
         add(self._mail_label(mail.get("subject") or headers.get("subject") or "(no subject)",
                              "color: #f1f5f9; font-size: 15px; font-weight: 800;"))
@@ -1192,11 +1009,6 @@ class DashboardWindow(QMainWindow):
         verdict.addWidget(self._mail_label(f"Mail risk score {result.score:.0f}/100",
                                            "color: #e2e8f0; font-size: 12px; font-weight: 700;"), 1)
         target.addLayout(verdict)
-        if case_actions:
-            self._add_case_actions(target, mail, result.score, in_cases)
-        elif in_cases:
-            add(self._mail_label("In case(s): " + ", ".join(case_code(c["id"]) for c in in_cases),
-                                 "color: #38bdf8; font-size: 11px;"))
 
         form = QFormLayout()
         form.setHorizontalSpacing(10)
@@ -1242,7 +1054,7 @@ class DashboardWindow(QMainWindow):
         add(self._mail_heading(f"INDICATORS IN THIS MAIL ({len(iocs)})"))
         ioc_table = self._plain_table(["Type", "Value", "Where"], [
             (str(i["type"]), str(i["value"]), str(i.get("context") or "")) for i in iocs])
-        selected_id = int(getattr(self, "_mail_view_ioc", {}).get("id", -1)) if case_actions else -1
+        selected_id = int(getattr(self, "_mail_view_ioc", {}).get("id", -1))
         for r, i in enumerate(iocs):
             if int(i["id"]) == selected_id:
                 ioc_table.selectRow(r)
@@ -1260,97 +1072,8 @@ class DashboardWindow(QMainWindow):
         body.setReadOnly(True)
         body.setMinimumHeight(240)
         body.setPlainText(mail.get("body_text") or
-                          "(No body text stored - this mail was loaded with an older version. "
-                          "Scan its folder again to store it.)")
+                          "(This mail has no readable text body.)")
         add(body)
-
-    def _add_case_actions(self, target: QVBoxLayout, mail: dict[str, Any], score: float,
-                          in_cases: list[dict[str, Any]]) -> None:
-        """Buttons under the verdict: open a case from this mail, or add it to one."""
-        high = score >= MAIL_HIGH_RISK_SCORE
-        colour = "#ef4444" if high else "#00f0ff"
-        row = QHBoxLayout()
-        self.mail_create_case_btn = QPushButton("📁 Create case from this mail")
-        self.mail_create_case_btn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
-        self.mail_create_case_btn.setToolTip(
-            "Open a new investigation case with this mail as its first evidence."
-            + ("  This mail is HIGH RISK." if high else ""))
-        self.mail_create_case_btn.setStyleSheet(f"""
-            QPushButton {{ background: transparent; color: {colour}; border: 1px solid {colour};
-                           border-radius: 5px; padding: 5px 10px; font-weight: 700; font-size: 11px; }}
-            QPushButton:hover {{ background: {colour}; color: #0a0e17; }}
-        """)
-        self.mail_create_case_btn.clicked.connect(
-            lambda _=False, m=mail, sc=score: self.create_case_from_mail(m, sc))
-        self.mail_add_case_btn = QPushButton("➕ Add to existing case")
-        self.mail_add_case_btn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
-        self.mail_add_case_btn.setStyleSheet("""
-            QPushButton { background: transparent; color: #94a3b8; border: 1px solid #2a3242;
-                          border-radius: 5px; padding: 5px 10px; font-weight: 700; font-size: 11px; }
-            QPushButton:hover { color: #ffffff; border-color: #94a3b8; }
-        """)
-        self.mail_add_case_btn.clicked.connect(lambda _=False, m=mail: self.add_mail_to_existing_case(m))
-        row.addWidget(self.mail_create_case_btn)
-        row.addWidget(self.mail_add_case_btn)
-        row.addStretch()
-        target.addLayout(row)
-        if in_cases:
-            target.addWidget(self._mail_label(
-                "Already in case: " + ", ".join(f"{case_code(c['id'])} ({c['title']})" for c in in_cases),
-                "color: #38bdf8; font-size: 11px;"))
-
-    def create_case_from_mail(self, mail: dict[str, Any], score: float = 0.0) -> int | None:
-        """Open a new case pre-filled from *mail* and link the mail to it."""
-        subject = str(mail.get("subject") or mail.get("filename") or "(no subject)")
-        high = score >= MAIL_HIGH_RISK_SCORE
-        risk = f"{'HIGH RISK' if high else 'LOW RISK'} ({score:.0f}/100)"
-        defaults = {
-            "title": f"{'Phishing' if high else 'Suspicious mail'}: {subject}"[:120],
-            "priority": "high" if high else "medium",
-            "description": f"Opened from mail {mail.get('filename', '')} - mail risk {risk}",
-            "notes": (f"Case opened from this mail:\n  Subject: {subject}\n"
-                      f"  From: {mail.get('from_addr', '')}\n"
-                      f"  File: {mail.get('filepath') or mail.get('filename', '')}\n"
-                      f"  Mail risk: {risk}"),
-        }
-        dlg = CreateCaseDialog(self, defaults=defaults)
-        if dlg.exec() != QDialog.DialogCode.Accepted:
-            return None
-        cid = self._save_new_case(dlg.get_data())
-        db = self.get_db()
-        try:
-            db.add_email_to_case(cid, int(mail["id"]))
-        finally:
-            db.close()
-        self._after_case_change(cid)
-        self.statusBar().showMessage(
-            f"✓ {case_code(cid)} created with this mail. See it on the Cases page.", 6000)
-        self._rerender_dashboard_mail(mail)
-        return cid
-
-    def add_mail_to_existing_case(self, mail: dict[str, Any]) -> int | None:
-        """Link *mail* to a case the analyst picks."""
-        subject = str(mail.get("subject") or mail.get("filename") or "(no subject)")
-        cid = self._choose_case("Add mail to case", f"Add the mail '{subject[:60]}' to which case?")
-        if cid is None:
-            return None
-        db = self.get_db()
-        try:
-            db.add_email_to_case(cid, int(mail["id"]))
-        finally:
-            db.close()
-        self._after_case_change(cid)
-        self.statusBar().showMessage(f"✓ Mail added to {case_code(cid)}.", 5000)
-        self._rerender_dashboard_mail(mail)
-        return cid
-
-    def _rerender_dashboard_mail(self, mail: dict[str, Any]) -> None:
-        """Redraw the open Dashboard mail so its "Already in case" line is current."""
-        if hasattr(self, "mail_body_layout"):
-            try:
-                self._render_mail(mail)
-            except RuntimeError:  # the mail view was rebuilt meanwhile
-                pass
 
     # =========================================================================
     # CONTEXT MENU & DEFANG / RE-ENRICH ACTIONS
@@ -1379,9 +1102,7 @@ class DashboardWindow(QMainWindow):
         menu.addSeparator()
         reenrich_act = menu.addAction("🔄 Re-enrich Indicator")
         menu.addSeparator()
-        link_case_act = menu.addAction("📁 Add to Investigation Case...")
-        menu.addSeparator()
-        remove_act = menu.addAction("🗑 Delete from this load   (Del)")
+        remove_act = menu.addAction("🗑 Delete from this scan   (Del)")
         restore_act = (menu.addAction(f"↺ Show removed indicators again ({len(self._hidden_ioc_ids)})")
                        if self._hidden_ioc_ids else None)
 
@@ -1392,8 +1113,6 @@ class DashboardWindow(QMainWindow):
             self.copy_raw_ioc(ioc_val)
         elif action == reenrich_act:
             self.re_enrich_ioc(ioc_id, ioc_type, ioc_val, freq)
-        elif action == link_case_act:
-            self.add_ioc_to_case_prompt(ioc_id, ioc_val)
         elif action == remove_act:
             self.remove_ioc_from_load(ioc_id, ioc_val)
         elif restore_act is not None and action == restore_act:
@@ -1423,16 +1142,19 @@ class DashboardWindow(QMainWindow):
             ioc_type=ioc_type,
             ioc_value=val,
             frequency=freq,
-            db_path=self.db_path,
-            force_refresh=True,
             parent=self,
         )
+        session = self.session
 
         def on_finished(result: dict) -> None:
             self.statusBar().showMessage(
                 f"✓ Re-enrichment complete for {val} — new score: {result['score']:.0f}/100", 6000
             )
-            # Scores may have changed: re-score the load and redraw the table
+            # Keep the lookups with the scan they belong to (if it is still on screen)
+            if session is not None and session is self.session:
+                for lookup in result.get("lookups", []):
+                    session.add_enrichment(ioc_id, **lookup)
+            # Scores may have changed: re-score the scan and redraw the table
             self._load_score_cache = None
             self._mail_risk_cache = None
             self.load_dash_data()
@@ -1450,884 +1172,7 @@ class DashboardWindow(QMainWindow):
         worker.start()
 
     # =========================================================================
-    # CASE HELPERS (shared by the Dashboard, the mail view and the Cases page)
-    # =========================================================================
-    @staticmethod
-    def _case_label(case: dict[str, Any]) -> str:
-        status = STATUS_TEXT.get(str(case.get("status")), str(case.get("status")))
-        return f"{case_code(case['id'])}   {case['title']}   [{status}]"
-
-    def _choose_case(self, title: str, prompt: str) -> int | None:
-        """Let the analyst pick a case (or create the first one). Returns its id or None."""
-        db = self.get_db()
-        try:
-            cases = db.get_all_cases()
-        finally:
-            db.close()
-        if not cases:
-            reply = QMessageBox.question(
-                self, "No Cases Found",
-                "No investigation case exists yet.\n\nWould you like to create a new case now?",
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            )
-            return self.handle_create_case() if reply == QMessageBox.StandardButton.Yes else None
-        labels = [self._case_label(c) for c in cases]
-        chosen, ok = QInputDialog.getItem(self, title, prompt, labels, 0, False)
-        if not ok or chosen not in labels:
-            return None
-        return int(cases[labels.index(chosen)]["id"])
-
-    def _save_new_case(self, data: dict[str, str]) -> int:
-        db = self.get_db()
-        try:
-            cid = db.create_case(title=data["title"], description=data["description"],
-                                 notes=data["notes"], priority=data["priority"])
-            if data.get("status", "open") != "open":
-                db.update_case(cid, status=data["status"])
-            return cid
-        finally:
-            db.close()
-
-    def _after_case_change(self, case_id: int | None = None) -> None:
-        """Refresh the Cases page and the Dashboard "active cases" card."""
-        self.load_cases_data(select_id=case_id)
-        db = self.get_db()
-        try:
-            self.kpi_cards["active_cases"].setText(str(db.get_case_stats().get("open", 0)))
-        finally:
-            db.close()
-
-    def add_ioc_to_case_prompt(self, ioc_id: int, ioc_val: str) -> None:
-        """Note an indicator in a chosen case."""
-        cid = self._choose_case("Add IOC to Case", f"Note the indicator  '{ioc_val}'  in which case?")
-        if cid is None:
-            return
-        db = self.get_db()
-        try:
-            case = db.get_case(cid)
-            if case:
-                db.update_case_notes(cid, f"{case.get('notes', '')}\n• [IOC] {ioc_val}".strip())
-        finally:
-            db.close()
-        self._after_case_change(cid)
-        self.statusBar().showMessage(f"✓ Added IOC '{ioc_val}' to {case_code(cid)}", 4000)
-
-    def handle_add_scan_to_case(self) -> None:
-        """Link the mails of the current load to a chosen case (Dashboard button)."""
-        if self.current_load_id is None:
-            return
-        self._link_load_to_case(self.current_load_id)
-
-    def _link_load_to_case(self, load_id: int) -> None:
-        cid = self._choose_case("Add Scan Results to Case", "Link the mails of this scan to which case?")
-        if cid is None:
-            return
-        db = self.get_db()
-        try:
-            email_ids = db.get_load_email_ids(load_id)
-            for email_id in email_ids:
-                db.add_email_to_case(cid, email_id)
-            db.batch_commit()
-        finally:
-            db.close()
-        self._after_case_change(cid)
-        self.statusBar().showMessage(f"✓ Linked {len(email_ids)} mail(s) to {case_code(cid)}", 5000)
-
-    @staticmethod
-    def _cell(text: Any, color: str = "#cbd5e1", bold: bool = False, mono: bool = False) -> QTableWidgetItem:
-        item = QTableWidgetItem(str(text))
-        item.setFont(QFont("Consolas" if mono else "Segoe UI", 9,
-                           QFont.Weight.Bold if bold else QFont.Weight.Normal))
-        item.setForeground(QColor(color))
-        item.setToolTip(str(text))
-        return item
-
-    @staticmethod
-    def _data_table(headers: list[str], stretch: int) -> QTableWidget:
-        table = QTableWidget(0, len(headers))
-        table.setObjectName("iocTable")
-        table.setHorizontalHeaderLabels(headers)
-        table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
-        table.setShowGrid(False)
-        table.setWordWrap(False)
-        table.setTextElideMode(Qt.TextElideMode.ElideRight)
-        table.verticalHeader().setVisible(False)
-        hdr = table.horizontalHeader()
-        for c in range(len(headers)):
-            hdr.setSectionResizeMode(c, QHeaderView.ResizeMode.ResizeToContents)
-        hdr.setSectionResizeMode(stretch, QHeaderView.ResizeMode.Stretch)
-        return table
-
-    @staticmethod
-    def _small_button(text: str, colour: str) -> QPushButton:
-        btn = QPushButton(text)
-        btn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
-        btn.setStyleSheet(f"""
-            QPushButton {{ background: transparent; color: {colour}; border: 1px solid {colour};
-                           border-radius: 5px; padding: 5px 12px; font-weight: 700; font-size: 11px; }}
-            QPushButton:hover {{ background: {colour}; color: #0a0e17; }}
-            QPushButton:disabled {{ color: #4a5568; border-color: #2d3748; background: transparent; }}
-        """)
-        return btn
-
-    _TAB_STYLE = """
-        QTabWidget::pane { border: 1px solid #2a3242; border-radius: 6px; background: #161920; top: -1px; }
-        QTabBar::tab { background: #1a1d24; color: #94a3b8; padding: 7px 16px; border: 1px solid #2a3242;
-                       border-bottom: none; border-top-left-radius: 6px; border-top-right-radius: 6px;
-                       margin-right: 2px; font-weight: 700; }
-        QTabBar::tab:selected { background: #202530; color: #00f0ff; }
-    """
-
-    # =========================================================================
-    # PAGE 1: CASES PAGE (saved cases + scan history by date)
-    # =========================================================================
-    def create_cases_page(self) -> QWidget:
-        page = QWidget()
-        page.setObjectName("contentContainer")
-        layout = QVBoxLayout(page)
-        layout.setContentsMargins(28, 22, 28, 22)
-        layout.setSpacing(14)
-
-        # Header Row
-        top_row = QHBoxLayout()
-        title_box = QVBoxLayout()
-        title_box.setSpacing(2)
-        h = QLabel("Forensic Incident Cases")
-        h.setObjectName("headerTitle")
-        sub = QLabel("Saved investigation cases with their mails, and every scan by date")
-        sub.setObjectName("headerSubtitle")
-        title_box.addWidget(h)
-        title_box.addWidget(sub)
-        top_row.addLayout(title_box)
-        top_row.addStretch()
-
-        new_case_btn = QPushButton("➕ New Investigation Case")
-        new_case_btn.setFixedHeight(38)
-        new_case_btn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
-        new_case_btn.setStyleSheet("""
-            QPushButton {
-                background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #00f0ff, stop:1 #0284c7);
-                color: #0a0e17; font-weight: 800; font-size: 12px;
-                border-radius: 6px; padding: 0px 16px; border: 1px solid #00f0ff;
-            }
-            QPushButton:hover { background: #38bdf8; }
-        """)
-        new_case_btn.clicked.connect(self.handle_create_case)
-        top_row.addWidget(new_case_btn)
-
-        export_btn = QPushButton("📦 Export Case (STIX / MISP / Report)")
-        export_btn.setFixedHeight(38)
-        export_btn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
-        export_btn.setStyleSheet("""
-            QPushButton {
-                background-color: #202530; color: #00f0ff;
-                border: 1px solid rgba(0, 240, 255, 0.4); border-radius: 6px;
-                font-weight: 700; font-size: 12px; padding: 0px 16px;
-            }
-            QPushButton:hover { background-color: rgba(0, 240, 255, 0.15); color: #ffffff; }
-        """)
-        export_btn.clicked.connect(self.handle_export_dialog)
-        top_row.addWidget(export_btn)
-        layout.addLayout(top_row)
-
-        # Metric Cards Row
-        metrics_box = QHBoxLayout()
-        metrics_box.setSpacing(14)
-        self.case_metric_labels: dict[str, QLabel] = {}
-        for key, title, col in [
-            ("open", "ACTIVE CASES (OPEN + IN PROGRESS)", "#00f0ff"),
-            ("high_priority", "HIGH / CRITICAL PRIORITY", "#f97316"),
-            ("closed", "CLOSED CASES", "#10b981"),
-            ("total", "ALL SAVED CASES", "#38bdf8"),
-        ]:
-            card = QFrame()
-            card.setObjectName("metricCard")
-            card.setStyleSheet(f"""
-                QFrame#metricCard {{
-                    background-color: #202530; border: 1px solid #2a3242;
-                    border-top: 3px solid {col}; border-radius: 8px;
-                }}
-            """)
-            cl = QVBoxLayout(card)
-            cl.setContentsMargins(14, 8, 14, 8)
-            t = QLabel(title)
-            t.setObjectName("metricSubTitle")
-            v = QLabel("0")
-            v.setStyleSheet(f"font-size: 22px; font-weight: 800; color: {col}; font-family: 'Consolas';")
-            cl.addWidget(t)
-            cl.addWidget(v)
-            metrics_box.addWidget(card)
-            self.case_metric_labels[key] = v
-        layout.addLayout(metrics_box)
-
-        self.cases_tabs = QTabWidget()
-        self.cases_tabs.setStyleSheet(self._TAB_STYLE)
-        self.cases_tabs.addTab(self._build_case_browser(), "📁  Cases")
-        self.cases_tabs.addTab(self._build_scan_history(), "🕘  Scan History (by date)")
-        layout.addWidget(self.cases_tabs, 1)
-
-        self._active_case: dict[str, Any] | None = None
-        self._case_mails: list[dict[str, Any]] = []
-        self._case_mail_scores: dict[int, float] = {}
-        self._scan_loads: list[dict[str, Any]] = []
-        self._clear_case_panel()
-        return page
-
-    def _build_case_browser(self) -> QWidget:
-        splitter = QSplitter(Qt.Orientation.Horizontal)
-        splitter.setChildrenCollapsible(False)
-
-        # ---- left: saved cases
-        table_card = QFrame()
-        table_card.setObjectName("tableContainer")
-        tc_lay = QVBoxLayout(table_card)
-        tc_lay.setContentsMargins(12, 10, 12, 10)
-        tc_lay.setSpacing(6)
-        t_lbl = QLabel("Saved Cases")
-        t_lbl.setObjectName("sectionTitle")
-        tc_lay.addWidget(t_lbl)
-        hint = QLabel("Click a case to see its mails. Double-click or right-click to edit, close or delete.")
-        hint.setStyleSheet("color: #64748b; font-size: 11px;")
-        hint.setWordWrap(True)
-        tc_lay.addWidget(hint)
-
-        self.cases_table = self._data_table(
-            ["Case ID", "Case Name", "Status", "Priority", "Mails", "Created At"], stretch=1)
-        self.cases_table.itemSelectionChanged.connect(self.on_case_table_selection_changed)
-        self.cases_table.cellDoubleClicked.connect(lambda *_: self.handle_edit_case())
-        self.cases_table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
-        self.cases_table.customContextMenuRequested.connect(self.on_case_context_menu)
-        tc_lay.addWidget(self.cases_table)
-        splitter.addWidget(table_card)
-
-        # ---- right: the selected case
-        self.case_details_card = QFrame()
-        self.case_details_card.setObjectName("rightSidebar")
-        self.case_details_card.setMinimumWidth(460)
-        cd_layout = QVBoxLayout(self.case_details_card)
-        cd_layout.setContentsMargins(14, 12, 14, 12)
-        cd_layout.setSpacing(8)
-
-        cd_title = QLabel("CASE DETAILS")
-        cd_title.setObjectName("rightSidebarTitle")
-        cd_layout.addWidget(cd_title)
-
-        self.case_selected_title = QLabel("")
-        self.case_selected_title.setTextFormat(Qt.TextFormat.PlainText)
-        self.case_selected_title.setStyleSheet("font-size: 14px; font-weight: 700; color: #00f0ff;")
-        self.case_selected_title.setWordWrap(True)
-        cd_layout.addWidget(self.case_selected_title)
-
-        self.case_info_label = self._mail_label("", "color: #cbd5e1; font-size: 11px; font-family: Consolas;")
-        cd_layout.addWidget(self.case_info_label)
-
-        btn_row = QHBoxLayout()
-        self.edit_case_btn = self._small_button("✏️ Edit / Update", "#00f0ff")
-        self.edit_case_btn.clicked.connect(self.handle_edit_case)
-        self.case_status_btn = self._small_button("Close Case", "#10b981")
-        self.case_status_btn.clicked.connect(self.handle_toggle_case_status)
-        self.delete_case_btn = self._small_button("🗑 Delete Case", "#ef4444")
-        self.delete_case_btn.clicked.connect(self.handle_delete_case)
-        for b in (self.edit_case_btn, self.case_status_btn, self.delete_case_btn):
-            btn_row.addWidget(b)
-        btn_row.addStretch()
-        cd_layout.addLayout(btn_row)
-
-        self.case_detail_tabs = QTabWidget()
-        self.case_detail_tabs.setStyleSheet(self._TAB_STYLE)
-
-        # tab 1: mails of the case + the selected mail
-        mails_tab = QSplitter(Qt.Orientation.Vertical)
-        mails_tab.setChildrenCollapsible(False)
-        top = QWidget()
-        top_lay = QVBoxLayout(top)
-        top_lay.setContentsMargins(6, 6, 6, 0)
-        top_lay.setSpacing(6)
-        self.case_mails_table = self._data_table(
-            ["Subject", "From", "Mail Risk", "Scanned", "Added"], stretch=0)
-        self.case_mails_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Interactive)
-        self.case_mails_table.setColumnWidth(1, 150)
-        self.case_mails_table.itemSelectionChanged.connect(self.on_case_mail_selected)
-        top_lay.addWidget(self.case_mails_table)
-        mail_btns = QHBoxLayout()
-        self.remove_case_mail_btn = self._small_button("➖ Remove selected mail from case", "#f59e0b")
-        self.remove_case_mail_btn.clicked.connect(self.handle_remove_case_mail)
-        mail_btns.addWidget(self.remove_case_mail_btn)
-        mail_btns.addStretch()
-        top_lay.addLayout(mail_btns)
-        mails_tab.addWidget(top)
-
-        self.case_mail_scroll = QScrollArea()
-        self.case_mail_scroll.setWidgetResizable(True)
-        self.case_mail_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.case_mail_scroll.setFrameShape(QFrame.Shape.NoFrame)
-        self.case_mail_scroll.setStyleSheet("background: transparent;")
-        mail_view = QWidget()
-        self.case_mail_body_layout = QVBoxLayout(mail_view)
-        self.case_mail_body_layout.setContentsMargins(8, 8, 8, 8)
-        self.case_mail_body_layout.setSpacing(8)
-        self.case_mail_scroll.setWidget(mail_view)
-        mails_tab.addWidget(self.case_mail_scroll)
-        mails_tab.setSizes([220, 420])
-        self.case_detail_tabs.addTab(mails_tab, "Mails (0)")
-
-        # tab 2: everything saved in the case, as text
-        self.case_saved_data = QPlainTextEdit()
-        self.case_saved_data.setReadOnly(True)
-        self.case_saved_data.setStyleSheet(
-            "background: #161920; color: #cbd5e1; font-family: Consolas; font-size: 11px; border: none;")
-        self.case_detail_tabs.addTab(self.case_saved_data, "Saved data")
-
-        # tab 3: analyst notes
-        notes_tab = QWidget()
-        notes_lay = QVBoxLayout(notes_tab)
-        notes_lay.setContentsMargins(6, 6, 6, 6)
-        self.case_notes_editor = QTextEdit()
-        self.case_notes_editor.setAcceptRichText(False)
-        self.case_notes_editor.setPlaceholderText("Write investigation findings, IOC links, timeline...")
-        notes_lay.addWidget(self.case_notes_editor, 1)
-        self.save_notes_btn = self._small_button("💾 Save Notes", "#00f0ff")
-        self.save_notes_btn.clicked.connect(self.handle_save_case_notes)
-        notes_lay.addWidget(self.save_notes_btn, 0, Qt.AlignmentFlag.AlignLeft)
-        self.case_detail_tabs.addTab(notes_tab, "Notes")
-
-        cd_layout.addWidget(self.case_detail_tabs, 1)
-        splitter.addWidget(self.case_details_card)
-        splitter.setStretchFactor(0, 2)
-        splitter.setStretchFactor(1, 3)
-        return splitter
-
-    # ---- cases: list ---------------------------------------------------------
-    def load_cases_data(self, select_id: int | None = None) -> None:
-        """Reload the saved cases (keeps the selected case) and the scan history."""
-        keep = select_id if select_id is not None else (self._active_case or {}).get("id")
-        db = self.get_db()
-        try:
-            stats = db.get_case_stats()
-            cases = db.get_all_cases()
-            counts = {int(c["id"]): db.get_email_count_for_case(int(c["id"])) for c in cases}
-        finally:
-            db.close()
-        for k, label in self.case_metric_labels.items():
-            label.setText(str(stats.get(k, 0)))
-
-        self.cases_table.blockSignals(True)
-        self.cases_table.clearSelection()
-        self.cases_table.setRowCount(len(cases))
-        keep_row = -1
-        for row_idx, c in enumerate(cases):
-            cid = int(c["id"])
-            status = str(c.get("status") or "open")
-            priority = str(c.get("priority") or "medium")
-            id_item = self._cell(case_code(cid), "#00f0ff", mono=True)
-            id_item.setData(Qt.ItemDataRole.UserRole, c)
-            self.cases_table.setItem(row_idx, 0, id_item)
-            self.cases_table.setItem(row_idx, 1, self._cell(c["title"], "#f1f5f9", bold=True))
-            self.cases_table.setItem(row_idx, 2, self._cell(
-                STATUS_TEXT.get(status, status).upper(), STATUS_COLOR.get(status, "#94a3b8"), bold=True))
-            self.cases_table.setItem(row_idx, 3, self._cell(
-                priority.upper(), PRIORITY_COLOR.get(priority, "#eab308"), bold=True))
-            self.cases_table.setItem(row_idx, 4, self._cell(counts.get(cid, 0), "#38bdf8", mono=True))
-            self.cases_table.setItem(row_idx, 5, self._cell(local_time(c.get("created_at")), "#64748b"))
-            self.cases_table.setRowHeight(row_idx, 34)
-            if keep is not None and cid == int(keep):
-                keep_row = row_idx
-        if keep_row >= 0:
-            self.cases_table.selectRow(keep_row)
-        self.cases_table.blockSignals(False)
-
-        if keep_row >= 0:
-            self.show_case(int(cases[keep_row]["id"]))
-        else:
-            self._clear_case_panel()
-        self.load_scan_history()
-
-    def on_case_table_selection_changed(self) -> None:
-        model = self.cases_table.selectionModel()
-        rows = model.selectedRows() if model else []
-        if not rows:
-            return
-        data = self.cases_table.item(rows[0].row(), 0).data(Qt.ItemDataRole.UserRole)
-        if data:
-            self.show_case(int(data["id"]))
-
-    def on_case_context_menu(self, pos: QPoint) -> None:
-        item = self.cases_table.itemAt(pos)
-        if not item:
-            return
-        self.cases_table.selectRow(item.row())
-        if not self._active_case:
-            return
-        menu = QMenu(self)
-        edit_act = menu.addAction("✏️ Edit / Update case...")
-        active = self._active_case.get("status") in ("open", "in_progress")
-        status_act = menu.addAction("🔒 Close case" if active else "🔓 Reopen case")
-        menu.addSeparator()
-        delete_act = menu.addAction("🗑 Delete case...")
-        action = menu.exec(self.cases_table.viewport().mapToGlobal(pos))
-        if action == edit_act:
-            self.handle_edit_case()
-        elif action == status_act:
-            self.handle_toggle_case_status()
-        elif action == delete_act:
-            self.handle_delete_case()
-
-    # ---- cases: the selected case ------------------------------------------
-    def _clear_case_panel(self) -> None:
-        self._active_case = None
-        self._case_mails = []
-        self._case_mail_scores = {}
-        self.case_selected_title.setText("Select a case to see its mails and saved data")
-        self.case_info_label.setText("")
-        self.case_mails_table.setRowCount(0)
-        self.case_detail_tabs.setTabText(0, "Mails (0)")
-        self.case_saved_data.clear()
-        self.case_notes_editor.clear()
-        for b in (self.edit_case_btn, self.case_status_btn, self.delete_case_btn,
-                  self.save_notes_btn, self.remove_case_mail_btn):
-            b.setEnabled(False)
-        self._case_mail_placeholder("No case selected.")
-
-    def _case_mail_placeholder(self, text: str) -> None:
-        self._delete_layout(self.case_mail_body_layout)
-        self.case_mail_body_layout.addWidget(self._mail_label(text, "color: #64748b; font-size: 12px;"))
-        self.case_mail_body_layout.addStretch()
-
-    def show_case(self, case_id: int) -> None:
-        """Fill the right side with one case: details, its mails, saved data and notes."""
-        db = self.get_db()
-        try:
-            case = db.get_case(case_id)
-            if case is None:
-                self._clear_case_panel()
-                return
-            mails = db.get_case_mails(case_id)
-            scores = score_emails(self.scorer, db, mails) if mails else {}
-            iocs = db.get_case_iocs(case_id)
-        finally:
-            db.close()
-        self._active_case = case
-        self._case_mails = mails
-        self._case_mail_scores = {int(eid): float(r.score) for eid, r in scores.items()}
-        status = str(case.get("status") or "open")
-        high = sum(1 for sc in self._case_mail_scores.values() if sc >= MAIL_HIGH_RISK_SCORE)
-
-        self.case_selected_title.setText(f"{case_code(case_id)}  ·  {case['title']}")
-        self.case_info_label.setText(
-            f"Status: {STATUS_TEXT.get(status, status):<12} Priority: {str(case.get('priority', '')).upper()}\n"
-            f"Created At: {local_time(case.get('created_at'))}    "
-            f"Last updated: {local_time(case.get('updated_at'))}\n"
-            f"Mails: {len(mails)} ({high} high risk)    Indicators: {len(iocs)}\n"
-            f"Description: {case.get('description') or '-'}")
-
-        active = status in ("open", "in_progress")
-        self.case_status_btn.setText("🔒 Close Case" if active else "🔓 Reopen Case")
-        for b in (self.edit_case_btn, self.case_status_btn, self.delete_case_btn, self.save_notes_btn):
-            b.setEnabled(True)
-        self.case_notes_editor.setPlainText(case.get("notes") or "")
-        self.case_saved_data.setPlainText(self._case_saved_text(case, mails, iocs))
-
-        self.case_detail_tabs.setTabText(0, f"Mails ({len(mails)})")
-        self.case_mails_table.blockSignals(True)
-        self.case_mails_table.setRowCount(len(mails))
-        for r, m in enumerate(mails):
-            score = self._case_mail_scores.get(int(m["id"]), 0.0)
-            is_high = score >= MAIL_HIGH_RISK_SCORE
-            self.case_mails_table.setItem(r, 0, self._cell(m.get("subject") or m.get("filename") or "(no subject)"))
-            self.case_mails_table.setItem(r, 1, self._cell(m.get("from_addr") or "", "#94a3b8"))
-            self.case_mails_table.setItem(r, 2, self._cell(
-                f"{'HIGH' if is_high else 'LOW'} RISK {score:.0f}", "#ef4444" if is_high else "#10b981", bold=True))
-            self.case_mails_table.setItem(r, 3, self._cell(local_time(m.get("scanned_at")) or "-", "#64748b"))
-            self.case_mails_table.setItem(r, 4, self._cell(local_time(m.get("case_added_at")), "#64748b"))
-        self.case_mails_table.blockSignals(False)
-        self.remove_case_mail_btn.setEnabled(False)
-        if mails:
-            self.case_mails_table.selectRow(0)
-            self.on_case_mail_selected()
-        else:
-            self._case_mail_placeholder(
-                "No mail in this case yet. Open a mail on the Dashboard (click an indicator) and press "
-                "'Create case from this mail' or 'Add to existing case'.")
-
-    def _case_saved_text(self, case: dict[str, Any], mails: list[dict[str, Any]],
-                         iocs: list[dict[str, Any]]) -> str:
-        """Everything stored for a case, as plain text."""
-        status = str(case.get("status") or "open")
-        lines = [
-            f"Case ID:       {case_code(case['id'])}",
-            f"Case name:     {case['title']}",
-            f"Status:        {STATUS_TEXT.get(status, status)}",
-            f"Priority:      {case.get('priority', '')}",
-            f"Created At:    {local_time(case.get('created_at'))}",
-            f"Last updated:  {local_time(case.get('updated_at'))}",
-            f"Description:   {case.get('description') or '-'}",
-            "",
-            f"MAILS IN THIS CASE ({len(mails)})",
-        ]
-        for i, m in enumerate(mails, start=1):
-            score = self._case_mail_scores.get(int(m["id"]), 0.0)
-            risk = "HIGH RISK" if score >= MAIL_HIGH_RISK_SCORE else "LOW RISK"
-            lines += [
-                f"{i:>3}. [{risk} {score:.0f}/100] {m.get('subject') or '(no subject)'}",
-                f"     From: {m.get('from_addr') or '-'}",
-                f"     File: {m.get('filepath') or m.get('filename') or '-'}",
-                f"     Scanned: {local_time(m.get('scanned_at')) or 'unknown'}"
-                + (f" (scan #{m['scan_id']}, folder {m.get('scan_folder') or '-'})" if m.get("scan_id") else "")
-                + f"    Added to case: {local_time(m.get('case_added_at'))}",
-            ]
-        if not mails:
-            lines.append("  (none)")
-        lines += ["", f"INDICATORS FROM THESE MAILS ({len(iocs)})"]
-        for ioc in iocs[:500]:
-            lines.append(f"  {str(ioc['type']):<10} {ioc['value']}    (in {ioc['case_mails']} mail(s))")
-        if len(iocs) > 500:
-            lines.append(f"  ... and {len(iocs) - 500} more")
-        if not iocs:
-            lines.append("  (none)")
-        lines += ["", "ANALYST NOTES", case.get("notes") or "(none)"]
-        return "\n".join(lines)
-
-    def on_case_mail_selected(self) -> None:
-        model = self.case_mails_table.selectionModel()
-        rows = model.selectedRows() if model else []
-        if not rows or rows[0].row() >= len(self._case_mails):
-            self.remove_case_mail_btn.setEnabled(False)
-            return
-        self.remove_case_mail_btn.setEnabled(True)
-        self._render_mail(self._case_mails[rows[0].row()], layout=self.case_mail_body_layout,
-                          case_actions=False)
-        self.case_mail_body_layout.addStretch()
-
-    def handle_remove_case_mail(self) -> None:
-        """Unlink the selected mail from the case (the mail stays stored)."""
-        model = self.case_mails_table.selectionModel()
-        rows = model.selectedRows() if model else []
-        if not self._active_case or not rows:
-            return
-        mail = self._case_mails[rows[0].row()]
-        cid = int(self._active_case["id"])
-        db = self.get_db()
-        try:
-            db.remove_email_from_case(cid, int(mail["id"]))
-        finally:
-            db.close()
-        self._after_case_change(cid)
-        self.statusBar().showMessage(
-            f"Removed the mail from {case_code(cid)} (it is still stored).", 5000)
-
-    # ---- cases: create / update / delete -----------------------------------
-    def handle_create_case(self) -> int | None:
-        dlg = CreateCaseDialog(self)
-        if dlg.exec() != QDialog.DialogCode.Accepted:
-            return None
-        cid = self._save_new_case(dlg.get_data())
-        self._after_case_change(cid)
-        self.statusBar().showMessage(f"✓ {case_code(cid)} created.", 4000)
-        return cid
-
-    def handle_edit_case(self) -> None:
-        """Update every field of the selected case (name, status, priority, description, notes)."""
-        if not self._active_case:
-            return
-        cid = int(self._active_case["id"])
-        dlg = CreateCaseDialog(self, case=self._active_case)
-        if dlg.exec() != QDialog.DialogCode.Accepted:
-            return
-        data = dlg.get_data()
-        db = self.get_db()
-        try:
-            db.update_case(cid, title=data["title"], description=data["description"], notes=data["notes"],
-                           status=data["status"], priority=data["priority"])
-        finally:
-            db.close()
-        self._after_case_change(cid)
-        self.statusBar().showMessage(f"✓ {case_code(cid)} updated.", 4000)
-
-    def handle_save_case_notes(self) -> None:
-        if not self._active_case:
-            return
-        cid = int(self._active_case["id"])
-        db = self.get_db()
-        try:
-            db.update_case_notes(cid, self.case_notes_editor.toPlainText())
-        finally:
-            db.close()
-        self._after_case_change(cid)
-        self.statusBar().showMessage(f"✓ Saved notes for {case_code(cid)}.", 3000)
-
-    def handle_toggle_case_status(self) -> None:
-        """Close an active case, or reopen a closed / archived one."""
-        if not self._active_case:
-            return
-        cid = int(self._active_case["id"])
-        active = self._active_case.get("status") in ("open", "in_progress")
-        new_status = "closed" if active else "open"
-        db = self.get_db()
-        try:
-            db.update_case_status(cid, new_status)
-        finally:
-            db.close()
-        self._after_case_change(cid)
-        self.statusBar().showMessage(f"✓ {case_code(cid)} is now {STATUS_TEXT[new_status].upper()}.", 4000)
-
-    def handle_delete_case(self) -> None:
-        if not self._active_case:
-            return
-        cid = int(self._active_case["id"])
-        confirm = QMessageBox.question(
-            self, "Delete Case",
-            f"Delete {case_code(cid)} '{self._active_case['title']}'?\n\n"
-            "The case, its notes and its mail links are removed. The mails themselves stay stored.\n"
-            "This cannot be undone.",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-        )
-        if confirm != QMessageBox.StandardButton.Yes:
-            return
-        db = self.get_db()
-        try:
-            db.delete_case(cid)
-        finally:
-            db.close()
-        self._active_case = None
-        self._after_case_change(None)
-        self.statusBar().showMessage(f"Deleted {case_code(cid)}.", 4000)
-
-    # ---- scan history by date ----------------------------------------------
-    def _build_scan_history(self) -> QWidget:
-        page = QWidget()
-        lay = QVBoxLayout(page)
-        lay.setContentsMargins(10, 10, 10, 10)
-        lay.setSpacing(8)
-
-        top = QHBoxLayout()
-        lbl = QLabel("Scan date:")
-        lbl.setStyleSheet("color: #94a3b8; font-weight: 700;")
-        top.addWidget(lbl)
-        self.scan_date_combo = QComboBox()
-        self.scan_date_combo.setMinimumWidth(220)
-        self.scan_date_combo.currentIndexChanged.connect(lambda _i: self._fill_scan_table())
-        top.addWidget(self.scan_date_combo)
-        top.addStretch()
-        self.scan_show_btn = self._small_button("📊 Show this scan on Dashboard", "#00f0ff")
-        self.scan_show_btn.clicked.connect(self.handle_show_scan_on_dashboard)
-        self.scan_case_btn = self._small_button("📁 Add this scan's mails to a case", "#10b981")
-        self.scan_case_btn.clicked.connect(self.handle_add_selected_scan_to_case)
-        top.addWidget(self.scan_show_btn)
-        top.addWidget(self.scan_case_btn)
-        lay.addLayout(top)
-
-        split = QSplitter(Qt.Orientation.Vertical)
-        split.setChildrenCollapsible(False)
-        self.scans_table = self._data_table(
-            ["Scan", "Date", "Time", "Folder", "Files", "Mails", "New", "Already stored",
-             "Skipped", "Failed", "Result"], stretch=3)
-        self.scans_table.itemSelectionChanged.connect(self.on_scan_selected)
-        split.addWidget(self.scans_table)
-
-        bottom = QWidget()
-        b_lay = QVBoxLayout(bottom)
-        b_lay.setContentsMargins(0, 4, 0, 0)
-        self.scan_detail_label = self._mail_label("", "color: #cbd5e1; font-size: 12px;")
-        b_lay.addWidget(self.scan_detail_label)
-        self.scan_mails_table = self._data_table(["Subject", "From", "Mail Risk", "File"], stretch=0)
-        b_lay.addWidget(self.scan_mails_table)
-        split.addWidget(bottom)
-        split.setSizes([260, 320])
-        lay.addWidget(split, 1)
-        self._clear_scan_details()
-        return page
-
-    def load_scan_history(self) -> None:
-        """Fill the date picker and the scan list (newest first)."""
-        db = self.get_db()
-        try:
-            self._scan_loads = db.get_loads()
-        finally:
-            db.close()
-        per_day: dict[str, int] = {}
-        for load in self._scan_loads:
-            day = local_time(load.get("started_at"))[:10]
-            per_day[day] = per_day.get(day, 0) + 1
-        keep = self.scan_date_combo.currentData()
-        self.scan_date_combo.blockSignals(True)
-        self.scan_date_combo.clear()
-        self.scan_date_combo.addItem(f"All dates  ({len(self._scan_loads)} scans)", "")
-        for day, n in per_day.items():
-            self.scan_date_combo.addItem(f"{day}  ({n} scan{'s' if n != 1 else ''})", day)
-        self.scan_date_combo.setCurrentIndex(max(0, self.scan_date_combo.findData(keep or "")))
-        self.scan_date_combo.blockSignals(False)
-        self._fill_scan_table()
-
-    def _fill_scan_table(self) -> None:
-        day = self.scan_date_combo.currentData() or ""
-        rows = [ld for ld in self._scan_loads if not day or local_time(ld.get("started_at"))[:10] == day]
-        selected = self._selected_scan()
-        keep = int(selected["id"]) if selected else None
-        self.scans_table.blockSignals(True)
-        self.scans_table.clearSelection()
-        self.scans_table.setRowCount(len(rows))
-        keep_row = -1
-        for r, ld in enumerate(rows):
-            when = local_time(ld.get("started_at"))
-            result = "cancelled" if ld.get("cancelled") else "complete"
-            cells = [
-                self._cell(f"#{ld['id']}", "#00f0ff", mono=True),
-                self._cell(when[:10], "#e2e8f0", bold=True),
-                self._cell(when[11:], "#94a3b8"),
-                self._cell(ld.get("folder") or "-", "#cbd5e1"),
-                self._cell(ld.get("files_found", 0), mono=True),
-                self._cell(ld.get("email_count", 0), "#38bdf8", bold=True, mono=True),
-                self._cell(ld.get("emails_new", 0), mono=True),
-                self._cell(ld.get("emails_duplicate", 0), mono=True),
-                self._cell(ld.get("files_skipped", 0), "#f59e0b" if ld.get("files_skipped") else "#cbd5e1", mono=True),
-                self._cell(ld.get("files_failed", 0), "#ef4444" if ld.get("files_failed") else "#cbd5e1", mono=True),
-                self._cell(result, "#f59e0b" if ld.get("cancelled") else "#10b981"),
-            ]
-            cells[0].setData(Qt.ItemDataRole.UserRole, ld)
-            for c, cell in enumerate(cells):
-                self.scans_table.setItem(r, c, cell)
-            if keep is not None and int(ld["id"]) == keep:
-                keep_row = r
-        if keep_row >= 0:
-            self.scans_table.selectRow(keep_row)
-        self.scans_table.blockSignals(False)
-        if keep_row < 0:
-            self._clear_scan_details(
-                "No scan recorded yet. Use 'Select .eml Folder & Analyze' on the Dashboard."
-                if not self._scan_loads else "Click a scan to see its mails.")
-
-    def _selected_scan(self) -> dict[str, Any] | None:
-        model = self.scans_table.selectionModel()
-        rows = model.selectedRows() if model else []
-        if not rows:
-            return None
-        item = self.scans_table.item(rows[0].row(), 0)
-        return item.data(Qt.ItemDataRole.UserRole) if item else None
-
-    def _clear_scan_details(self, text: str = "Click a scan to see its mails.") -> None:
-        self.scan_detail_label.setText(text)
-        self.scan_mails_table.setRowCount(0)
-        self.scan_show_btn.setEnabled(False)
-        self.scan_case_btn.setEnabled(False)
-
-    def on_scan_selected(self) -> None:
-        load = self._selected_scan()
-        if not load:
-            self._clear_scan_details()
-            return
-        db = self.get_db()
-        try:
-            mails = db.get_load_emails(int(load["id"]))
-            scores = {int(e): float(r.score) for e, r in score_emails(self.scorer, db, mails).items()} if mails else {}
-        finally:
-            db.close()
-        mails.sort(key=lambda m: -scores.get(int(m["id"]), 0.0))
-        high = sum(1 for sc in scores.values() if sc >= MAIL_HIGH_RISK_SCORE)
-        self.scan_detail_label.setText(
-            f"Scan #{load['id']}  ·  {local_time(load.get('started_at'))}  ·  {load.get('folder') or '-'}\n"
-            f"{len(mails)} mail(s) in this scan: {load.get('emails_new', 0)} new, "
-            f"{load.get('emails_duplicate', 0)} already stored; {load.get('files_skipped', 0)} file(s) skipped, "
-            f"{load.get('files_failed', 0)} failed.   HIGH-RISK mails: {high}")
-        self.scan_mails_table.setRowCount(len(mails))
-        for r, m in enumerate(mails):
-            score = scores.get(int(m["id"]), 0.0)
-            is_high = score >= MAIL_HIGH_RISK_SCORE
-            self.scan_mails_table.setItem(r, 0, self._cell(m.get("subject") or "(no subject)"))
-            self.scan_mails_table.setItem(r, 1, self._cell(m.get("from_addr") or "", "#94a3b8"))
-            self.scan_mails_table.setItem(r, 2, self._cell(
-                f"{'HIGH' if is_high else 'LOW'} RISK {score:.0f}", "#ef4444" if is_high else "#10b981", bold=True))
-            self.scan_mails_table.setItem(r, 3, self._cell(m.get("filename") or "", "#64748b"))
-        self.scan_show_btn.setEnabled(True)
-        self.scan_case_btn.setEnabled(bool(mails))
-
-    def handle_show_scan_on_dashboard(self) -> None:
-        load = self._selected_scan()
-        if load:
-            self.show_load(int(load["id"]))
-            self.select_nav_button(0)
-
-    def handle_add_selected_scan_to_case(self) -> None:
-        load = self._selected_scan()
-        if load:
-            self._link_load_to_case(int(load["id"]))
-
-    def handle_export_dialog(self) -> None:
-        """Export case or full corpus to STIX 2.1, MISP, HTML, or PDF report."""
-        db = self.get_db()
-        try:
-            if hasattr(self, "_active_case") and self._active_case:
-                cid = self._active_case["id"]
-                emails = db.get_emails_for_case(cid)
-                title = f"Case #{cid} - {self._active_case.get('title', 'Investigation')}"
-                case_info = self._active_case
-            else:
-                emails = db.get_recent_emails(limit=100)
-                title = "MailIntel Incident Investigation"
-                case_info = None
-
-            eids = [e["id"] for e in emails]
-            iocs_map = db.get_iocs_for_emails(eids)
-            iocs = []
-            seen = set()
-            for ilist in iocs_map.values():
-                for i in ilist:
-                    k = f"{i['type']}:{i['value']}"
-                    if k not in seen:
-                        seen.add(k)
-                        iocs.append(i)
-
-            if not iocs and not emails:
-                QMessageBox.information(self, "No Artifacts", "No emails or IOCs found to export.")
-                return
-
-            dest_folder = QFileDialog.getExistingDirectory(
-                self, "Select Directory to Export Intelligence Packages", ""
-            )
-            if not dest_folder:
-                return
-
-            out_dir = Path(dest_folder)
-            # 1. STIX 2.1
-            stix_exp = StixExporter()
-            stix_exp.export_to_file(out_dir / "mailintel_stix2.1_bundle.json", iocs=iocs, emails=emails)
-
-            # 2. MISP Event
-            misp_exp = MispExporter()
-            misp_exp.export_to_file(out_dir / "mailintel_misp_event.json", iocs=iocs, emails=emails, event_info=title)
-
-            # 3. HTML Incident Report
-            rep_exp = ReportExporter()
-            rep_exp.export_html(
-                out_dir / "incident_report.html",
-                incident_title=title,
-                emails=emails,
-                iocs=iocs,
-                case_details=case_info,
-            )
-
-            # 4. PDF Incident Report
-            rep_exp.export_pdf(
-                out_dir / "incident_report.pdf",
-                incident_title=title,
-                emails=emails,
-                iocs=iocs,
-                case_details=case_info,
-            )
-
-            QMessageBox.information(
-                self,
-                "Export Complete",
-                f"Successfully generated STIX 2.1 bundle, MISP JSON, HTML report, and PDF report in:\n{out_dir}",
-            )
-        except Exception as exc:
-            QMessageBox.critical(self, "Export Error", f"Failed generating export packages: {exc}")
-        finally:
-            db.close()
-
-    # =========================================================================
-    # PAGE 2: GRAPH PAGE (PYVIS IN QWEBENGINEVIEW WITH INTERACTIVE CORRELATION)
+    # PAGE 1: GRAPH PAGE (PYVIS IN QWEBENGINEVIEW WITH INTERACTIVE CORRELATION)
     # =========================================================================
     def create_graph_page(self) -> QWidget:
         page = QWidget()
@@ -2398,7 +1243,7 @@ class DashboardWindow(QMainWindow):
         # 2. Filter & Legend Bar
         filter_bar = QFrame()
         filter_bar.setObjectName("tableContainer")
-        # row 1: View / Scan / Sender (or Campaign); row 2: legend - one row had no room for both
+        # row 1: View / Sender (or Campaign); row 2: legend
         bar_rows = QVBoxLayout(filter_bar)
         bar_rows.setContentsMargins(16, 8, 16, 6)
         bar_rows.setSpacing(4)
@@ -2420,23 +1265,13 @@ class DashboardWindow(QMainWindow):
         self.graph_view_combo.currentIndexChanged.connect(self.on_graph_view_changed)
         fb_layout.addWidget(self.graph_view_combo, 2)
 
-        scan_lbl = QLabel("Scan:")
-        scan_lbl.setStyleSheet("color: #cbd5e1; font-weight: 600; font-size: 12px;")
-        fb_layout.addWidget(scan_lbl)
-        self.graph_scan_combo = QComboBox()
-        self.graph_scan_combo.setFixedHeight(30)
-        self.graph_scan_combo.setToolTip("Which saved scan (folder load) to draw. The Sender list follows it.")
-        self.graph_scan_combo.currentIndexChanged.connect(self.on_graph_scan_changed)
-        fb_layout.addWidget(self.graph_scan_combo, 3)
-        self._graph_newest_scan: int | None = None
-
         self.graph_focus_label = QLabel("Sender:")
         self.graph_focus_label.setStyleSheet("color: #cbd5e1; font-weight: 600; font-size: 12px;")
         fb_layout.addWidget(self.graph_focus_label)
 
         self.graph_focus_combo = QComboBox()
         self.graph_focus_combo.setFixedHeight(30)
-        self.graph_focus_combo.setToolTip("Senders of the chosen scan, busiest first; the graph shows one")
+        self.graph_focus_combo.setToolTip("Senders of this scan, busiest first; the graph shows one")
         self.graph_focus_combo.currentIndexChanged.connect(self.on_graph_filter_changed)
         fb_layout.addWidget(self.graph_focus_combo, 3)
 
@@ -2453,8 +1288,8 @@ class DashboardWindow(QMainWindow):
 
         # Combos shrink to the room there is (a long sender / folder name must not push them
         # over the legend); the full text is in the drop-down list and the tooltip.
-        for combo, chars in ((self.graph_view_combo, 16), (self.graph_scan_combo, 14),
-                             (self.graph_focus_combo, 14), (self.graph_campaign_combo, 14)):
+        for combo, chars in ((self.graph_view_combo, 16), (self.graph_focus_combo, 14),
+                             (self.graph_campaign_combo, 14)):
             combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
             combo.setMinimumContentsLength(chars)
             combo.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
@@ -2492,7 +1327,7 @@ class DashboardWindow(QMainWindow):
             legend_row.addWidget(dot)
         legend_row.addStretch()
         self.graph_legend_label = legend_lbl
-        for label in (view_lbl, scan_lbl, self.graph_focus_label, camp_lbl, legend_lbl,
+        for label in (view_lbl, self.graph_focus_label, camp_lbl, legend_lbl,
                       *self._graph_network_legend, *self._graph_flow_legend):
             label.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Preferred)
 
@@ -2583,7 +1418,6 @@ class DashboardWindow(QMainWindow):
         layout.addWidget(self.graph_splitter, 1)
 
         self._flow_summary: FlowSummary | None = None
-        self._flow_mails_stored = 0
         self._apply_graph_view_controls(self.graph_view_combo.currentData() or "ip")
         return page
 
@@ -2654,72 +1488,22 @@ class DashboardWindow(QMainWindow):
             self.on_graph_node_deselected()
 
     def load_graph_data(self) -> None:
-        """Load the data of the selected Graph view and draw it."""
+        """Draw the selected Graph view from the scan in memory."""
         mode = self._graph_mode()
         self._apply_graph_view_controls(mode)
-        self._fill_graph_scan_combo()
         if mode == "network":
             self._load_network_graph()
             return
-
-        db = self.get_db()
-        try:
-            emails = self._graph_emails(db, FLOW_MAX_EMAILS)
-            stored = db.get_email_count() if self._graph_scan() == ALL_SCANS else len(emails)
-        finally:
-            db.close()
-        if not emails:
+        mails = self.session.mails if self.session is not None else []
+        if not mails:
             self._flow_summary = None
             self._fill_graph_focus_combo()
-            self.graph_stats_label.setText(
-                "No emails ingested in database yet." if self._graph_scan() == ALL_SCANS
-                else "This scan has no stored mails.")
+            self.graph_stats_label.setText(NO_SCAN_TEXT)
+            self._show_graph_html("")
             return
-        self._flow_summary = build_flows(emails, mode)
-        self._flow_mails_stored = stored
+        self._flow_summary = build_flows(mails, mode)
         self._fill_graph_focus_combo()
         self._render_active_graph()
-
-    def _graph_scan(self) -> int:
-        """Load id chosen in the "Scan" box (``ALL_SCANS`` = every stored mail)."""
-        return int(self.graph_scan_combo.currentData() or ALL_SCANS)
-
-    def _graph_emails(self, db: Database, limit: int) -> list[dict[str, Any]]:
-        """Mails of the chosen scan, or the *limit* newest stored mails for "All scans"."""
-        scan = self._graph_scan()
-        return db.get_load_emails(scan) if scan != ALL_SCANS else db.search_emails(limit=limit)
-
-    def _fill_graph_scan_combo(self) -> None:
-        """Every saved scan, newest first, then "All scans". A new scan is selected when it appears."""
-        db = self.get_db()
-        try:
-            loads = db.get_loads()
-        finally:
-            db.close()
-        newest = int(loads[0]["id"]) if loads else None
-        previous = self.graph_scan_combo.currentData()
-        if newest != self._graph_newest_scan or previous is None:
-            wanted = newest if newest is not None else ALL_SCANS
-        else:
-            wanted = int(previous)
-        self._graph_newest_scan = newest
-
-        self.graph_scan_combo.blockSignals(True)
-        self.graph_scan_combo.clear()
-        for ld in loads:
-            folder = str(ld.get("folder") or "")
-            self.graph_scan_combo.addItem(
-                f"#{ld['id']}   {local_time(ld.get('started_at'))}   {Path(folder).name or folder or '-'}"
-                f"   ({ld.get('email_count', 0)} mails)", int(ld["id"]))
-            self.graph_scan_combo.setItemData(self.graph_scan_combo.count() - 1, folder,
-                                              Qt.ItemDataRole.ToolTipRole)
-        self.graph_scan_combo.addItem("All scans (whole database)", ALL_SCANS)
-        self.graph_scan_combo.setCurrentIndex(max(0, self.graph_scan_combo.findData(wanted)))
-        self.graph_scan_combo.blockSignals(False)
-
-    def on_graph_scan_changed(self) -> None:
-        """A different scan: rebuild the Sender list and the graph from its mails."""
-        self.load_graph_data()
 
     def _fill_graph_focus_combo(self) -> None:
         """Every sender of the chosen mails, busiest first (keeps the current choice if possible)."""
@@ -2738,37 +1522,34 @@ class DashboardWindow(QMainWindow):
         self.graph_focus_combo.blockSignals(False)
 
     def _load_network_graph(self) -> None:
-        """Fetch ingested email and IOC data from SQLite, cluster into campaigns, and render graph."""
-        db = self.get_db()
-        try:
-            emails = self._graph_emails(db, NETWORK_MAX_EMAILS)[-NETWORK_MAX_EMAILS:]
-            if not emails:
-                self.graph_stats_label.setText("No emails ingested in database yet.")
-                return
+        """Cluster the scan's newest mails into campaigns and draw the entity network."""
+        session = self.session
+        emails = session.mails[-NETWORK_MAX_EMAILS:] if session is not None else []
+        if session is None or not emails:
+            self.graph_stats_label.setText(NO_SCAN_TEXT)
+            self._show_graph_html("")
+            return
+        email_ids = [int(e["id"]) for e in emails]
+        email_iocs_map = session.iocs_by_mail(email_ids)
 
-            email_ids = [e["id"] for e in emails]
-            email_iocs_map = db.get_iocs_for_emails(email_ids)
+        # Cluster emails into campaigns via shared IOCs, sender infrastructure, and TF-IDF
+        self._current_campaigns = self.clusterer.cluster_emails(emails, email_iocs_map)
 
-            # Cluster emails into campaigns via shared IOCs, sender infrastructure, and TF-IDF
-            self._current_campaigns = self.clusterer.cluster_emails(emails, email_iocs_map)
+        # Populate campaign combo box
+        self.graph_campaign_combo.blockSignals(True)
+        self.graph_campaign_combo.clear()
+        self.graph_campaign_combo.addItem("All Campaigns (Corpus Wide)", "all")
+        for c in self._current_campaigns:
+            self.graph_campaign_combo.addItem(
+                f"{c.campaign_id}: {c.name} ({len(c.email_ids)} emails)", c.campaign_id
+            )
+        self.graph_campaign_combo.blockSignals(False)
 
-            # Populate campaign combo box
-            self.graph_campaign_combo.blockSignals(True)
-            self.graph_campaign_combo.clear()
-            self.graph_campaign_combo.addItem("All Campaigns (Corpus Wide)", "all")
-            for c in self._current_campaigns:
-                self.graph_campaign_combo.addItem(
-                    f"{c.campaign_id}: {c.name} ({len(c.email_ids)} emails)", c.campaign_id
-                )
-            self.graph_campaign_combo.blockSignals(False)
+        self._cached_emails = emails
+        self._cached_iocs_map = email_iocs_map
+        self._cached_attachments_map = session.attachments_by_mail(email_ids)
 
-            self._cached_emails = emails
-            self._cached_iocs_map = email_iocs_map
-            self._cached_attachments_map = db.get_attachments_for_emails(email_ids)
-
-            self._render_active_graph()
-        finally:
-            db.close()
+        self._render_active_graph()
 
     def _render_active_graph(self) -> None:
         """Draw the selected view (mail flow or the old entity network)."""
@@ -2826,15 +1607,13 @@ class DashboardWindow(QMainWindow):
         focus = self.graph_focus_combo.currentData() or ""
         graph = build_flow_graph(summary, focus)
         what = "sending IP" if summary.mode == "ip" else "From domain"
-        scope = "the whole database" if self._graph_scan() == ALL_SCANS else f"scan #{self._graph_scan()}"
+        scope = "this scan"
 
         flow = summary.sender(focus) if focus else None
         text = (f"{focus}: {flow.mail_count} mails → {flow.recipient_count} recipients"
                 if flow else f"No {what} found")
         text += f"   |   {len(summary.senders)} {what}s in {scope}"
         text += f"   |   {summary.mails_without_sender:,} of {summary.mails_total:,} mails have no {what}"
-        if self._flow_mails_stored > summary.mails_total:
-            text += f" (latest {summary.mails_total:,} of {self._flow_mails_stored:,} stored mails)"
         self.graph_stats_label.setText(text)
 
         self._show_graph_html(graph.to_html())
@@ -3196,7 +1975,7 @@ class DashboardWindow(QMainWindow):
         self._render_active_graph()
 
     # =========================================================================
-    # PAGE 3: INTEL PAGE (REAL ENRICHMENT STATUS & MITRE ATT&CK)
+    # PAGE 2: INTEL PAGE (REAL ENRICHMENT STATUS & MITRE ATT&CK)
     # =========================================================================
     def create_intel_page(self) -> QWidget:
         page = QWidget()
@@ -3306,75 +2085,72 @@ class DashboardWindow(QMainWindow):
         return page
 
     def load_intel_data(self) -> None:
-        """Refresh real API status, DB cached counts, and observed ATT&CK techniques."""
-        db = self.get_db()
-        try:
-            stats = db.get_enrichment_stats()
+        """Refresh API status, this scan's lookups, and observed ATT&CK techniques."""
+        session = self.session
+        stats = session.enrichment_stats() if session is not None else {}
 
-            for slug, (status_lbl, cache_lbl) in self.feed_status_widgets.items():
-                p_stats = stats.get(slug, {})
-                cached_cnt = p_stats.get("total", 0)
-                mal_cnt = p_stats.get("malicious", 0)
+        for slug, (status_lbl, cache_lbl) in self.feed_status_widgets.items():
+            p_stats = stats.get(slug, {})
+            cached_cnt = p_stats.get("total", 0)
+            mal_cnt = p_stats.get("malicious", 0)
 
-                key = get_api_key(slug)
-                if slug == "rdap":
-                    status_lbl.setText("● Active (Public Feed)")
-                    status_lbl.setStyleSheet("font-size: 11px; font-weight: 600; color: #10b981;")
-                elif key:
-                    status_lbl.setText("● Configured (Key in OS Keyring)")
-                    status_lbl.setStyleSheet("font-size: 11px; font-weight: 600; color: #10b981;")
-                else:
-                    status_lbl.setText("○ Not Configured (API Key Missing)")
-                    status_lbl.setStyleSheet("font-size: 11px; font-weight: 600; color: #f59e0b;")
+            key = get_api_key(slug)
+            if slug == "rdap":
+                status_lbl.setText("● Active (Public Feed)")
+                status_lbl.setStyleSheet("font-size: 11px; font-weight: 600; color: #10b981;")
+            elif key:
+                status_lbl.setText("● Configured (Key in OS Keyring)")
+                status_lbl.setStyleSheet("font-size: 11px; font-weight: 600; color: #10b981;")
+            else:
+                status_lbl.setText("○ Not Configured (API Key Missing)")
+                status_lbl.setStyleSheet("font-size: 11px; font-weight: 600; color: #f59e0b;")
 
-                cache_lbl.setText(f"{cached_cnt:,} cached lookups ({mal_cnt:,} flagged malicious)")
+            cache_lbl.setText(f"{cached_cnt:,} lookups in this scan ({mal_cnt:,} flagged malicious)")
 
-            # Query real ATT&CK evidence in corpus
-            all_techs = self.mitre_mapper.all_techniques()
-            self.mitre_table.setRowCount(len(all_techs))
+        # ATT&CK evidence in the scanned mails
+        all_techs = self.mitre_mapper.all_techniques()
+        self.mitre_table.setRowCount(len(all_techs))
 
-            email_with_urls = db._conn.execute("SELECT COUNT(*) FROM emails WHERE url_count > 0").fetchone()[0]
-            email_with_att = db._conn.execute("SELECT COUNT(*) FROM emails WHERE attach_count > 0").fetchone()[0]
+        mails = session.mails if session is not None else []
+        email_with_urls = sum(1 for m in mails if m.get("url_count"))
+        email_with_att = sum(1 for m in mails if m.get("attach_count"))
 
-            for row_idx, tech in enumerate(all_techs):
-                tid_item = QTableWidgetItem(tech.technique_id)
-                tid_item.setFont(QFont("Consolas", 10, QFont.Weight.Bold))
-                tid_item.setForeground(QColor("#00f0ff"))
-                self.mitre_table.setItem(row_idx, 0, tid_item)
+        for row_idx, tech in enumerate(all_techs):
+            tid_item = QTableWidgetItem(tech.technique_id)
+            tid_item.setFont(QFont("Consolas", 10, QFont.Weight.Bold))
+            tid_item.setForeground(QColor("#00f0ff"))
+            self.mitre_table.setItem(row_idx, 0, tid_item)
 
-                name_item = QTableWidgetItem(tech.name)
-                name_item.setFont(QFont("Segoe UI", 9, QFont.Weight.Bold))
-                self.mitre_table.setItem(row_idx, 1, name_item)
+            name_item = QTableWidgetItem(tech.name)
+            name_item.setFont(QFont("Segoe UI", 9, QFont.Weight.Bold))
+            self.mitre_table.setItem(row_idx, 1, name_item)
 
-                tactic_item = QTableWidgetItem(tech.tactic)
-                tactic_item.setFont(QFont("Segoe UI", 9))
-                tactic_item.setForeground(QColor("#a78bfa"))
-                self.mitre_table.setItem(row_idx, 2, tactic_item)
+            tactic_item = QTableWidgetItem(tech.tactic)
+            tactic_item.setFont(QFont("Segoe UI", 9))
+            tactic_item.setForeground(QColor("#a78bfa"))
+            self.mitre_table.setItem(row_idx, 2, tactic_item)
 
-                tag_item = QTableWidgetItem(tech.behaviour_tag)
-                tag_item.setFont(QFont("Consolas", 9))
-                tag_item.setForeground(QColor("#94a3b8"))
-                self.mitre_table.setItem(row_idx, 3, tag_item)
+            tag_item = QTableWidgetItem(tech.behaviour_tag)
+            tag_item.setFont(QFont("Consolas", 9))
+            tag_item.setForeground(QColor("#94a3b8"))
+            self.mitre_table.setItem(row_idx, 3, tag_item)
 
-                # Real observation verdict
-                is_observed = False
-                obs_detail = "0 detections"
-                if "link" in tech.behaviour_tag and email_with_urls > 0:
-                    is_observed = True
-                    obs_detail = f"Observed ({email_with_urls:,} emails)"
-                elif "attachment" in tech.behaviour_tag and email_with_att > 0:
-                    is_observed = True
-                    obs_detail = f"Observed ({email_with_att:,} emails)"
+            # Real observation verdict
+            is_observed = False
+            obs_detail = "0 detections"
+            if "link" in tech.behaviour_tag and email_with_urls > 0:
+                is_observed = True
+                obs_detail = f"Observed ({email_with_urls:,} emails)"
+            elif "attachment" in tech.behaviour_tag and email_with_att > 0:
+                is_observed = True
+                obs_detail = f"Observed ({email_with_att:,} emails)"
 
-                st_item = QTableWidgetItem(obs_detail)
-                st_item.setFont(QFont("Segoe UI", 9, QFont.Weight.Bold))
-                st_item.setForeground(QColor("#10b981" if is_observed else "#64748b"))
-                self.mitre_table.setItem(row_idx, 4, st_item)
+            st_item = QTableWidgetItem(obs_detail)
+            st_item.setFont(QFont("Segoe UI", 9, QFont.Weight.Bold))
+            st_item.setForeground(QColor("#10b981" if is_observed else "#64748b"))
+            self.mitre_table.setItem(row_idx, 4, st_item)
 
-                self.mitre_table.setRowHeight(row_idx, 34)
-
-        finally:
-            db.close()
+            self.mitre_table.setRowHeight(row_idx, 34)
 
     def handle_test_feed_connectivity(self, provider_slug: str) -> None:
         """Run connectivity check against the provider API."""
@@ -3412,7 +2188,7 @@ class DashboardWindow(QMainWindow):
         self.load_intel_data()
 
     # =========================================================================
-    # PAGE 4: CONFIG PAGE (API KEYS, WHITELIST, SCORE WEIGHTS)
+    # PAGE 3: CONFIG PAGE (API KEYS, WHITELIST, SCORE WEIGHTS)
     # =========================================================================
     def create_config_page(self) -> QWidget:
         page = QWidget()
@@ -3665,199 +2441,15 @@ class DashboardWindow(QMainWindow):
     # =========================================================================
     # GLOBAL REFRESH & PROGRESS HELPERS
     # =========================================================================
-    def refresh_all_data(self, db: Database | None = None) -> None:
-        """Global refresh called after a scan completes."""
+    def refresh_all_data(self) -> None:
+        """Redraw every page from the scan in memory (after a scan or Clean All)."""
         self.load_dash_data()
-        self.load_cases_data()
         self.load_intel_data()
-        if hasattr(self, "stacked_widget") and self.stacked_widget.currentIndex() == 2:
+        if hasattr(self, "stacked_widget") and self.stacked_widget.currentIndex() == PAGE_GRAPH:
             self.load_graph_data()
-        if hasattr(self, "stacked_widget") and self.stacked_widget.currentIndex() == 5:
-            self.load_mails_data()
-
-    def populate_table_from_db(self, db: Database) -> None:
-        """Backward-compatibility hook for main.py."""
-        self.load_dash_data()
-
-    def update_kpi_from_db(self, db: Database) -> None:
-        """Backward-compatibility hook for main.py."""
-        self.refresh_all_data()
-
-    # -------------------------------------------------------------------------
-    # PAGE 5: MAILS (list of stored mails with risk score and flags)
-    # -------------------------------------------------------------------------
-    def create_mails_page(self) -> QWidget:
-        page = QWidget()
-        page.setObjectName("contentContainer")
-        layout = QVBoxLayout(page)
-        layout.setContentsMargins(28, 22, 28, 22)
-        layout.setSpacing(14)
-
-        header_row = QHBoxLayout()
-        title_box = QVBoxLayout()
-        title_box.setSpacing(2)
-        title = QLabel("Mails")
-        title.setObjectName("headerTitle")
-        subtitle = QLabel("Every stored mail with its risk score, authentication result and warning flags")
-        subtitle.setObjectName("headerSubtitle")
-        title_box.addWidget(title)
-        title_box.addWidget(subtitle)
-        header_row.addLayout(title_box)
-        header_row.addStretch()
-
-        self.mail_filter = QComboBox()
-        self.mail_filter.setFixedHeight(38)
-        self.mail_filter.setMinimumWidth(240)
-        for label, key in MAIL_FILTER_CHOICES:
-            self.mail_filter.addItem(label, key)
-        self.mail_filter.currentIndexChanged.connect(self.load_mails_data)
-        header_row.addWidget(self.mail_filter)
-
-        self.mail_search = QLineEdit()
-        self.mail_search.setObjectName("searchBar")
-        self.mail_search.setPlaceholderText("Search subject, sender or file name...")
-        self.mail_search.setFixedWidth(300)
-        self.mail_search.setFixedHeight(38)
-        self.mail_search.textChanged.connect(self.load_mails_data)
-        header_row.addWidget(self.mail_search)
-        layout.addLayout(header_row)
-
-        self.mail_count_label = QLabel("No mails stored yet - scan a folder first")
-        self.mail_count_label.setObjectName("recordCountLabel")
-        layout.addWidget(self.mail_count_label)
-
-        splitter = QSplitter(Qt.Orientation.Vertical)
-        self.mail_table = QTableWidget()
-        self.mail_table.setObjectName("iocTable")
-        self.mail_table.setColumnCount(8)
-        self.mail_table.setHorizontalHeaderLabels(
-            ["Severity", "Score", "Subject", "From", "Date", "Flags", "Att.", "File"]
-        )
-        self.mail_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        self.mail_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        self.mail_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
-        self.mail_table.setShowGrid(False)
-        self.mail_table.verticalHeader().setVisible(False)
-        self.mail_table.itemSelectionChanged.connect(self.on_mail_selection_changed)
-        hdr = self.mail_table.horizontalHeader()
-        for col, mode in enumerate([
-            QHeaderView.ResizeMode.ResizeToContents, QHeaderView.ResizeMode.ResizeToContents,
-            QHeaderView.ResizeMode.Stretch, QHeaderView.ResizeMode.Stretch,
-            QHeaderView.ResizeMode.ResizeToContents, QHeaderView.ResizeMode.Stretch,
-            QHeaderView.ResizeMode.ResizeToContents, QHeaderView.ResizeMode.ResizeToContents,
-        ]):
-            hdr.setSectionResizeMode(col, mode)
-        splitter.addWidget(self.mail_table)
-
-        self.mail_summary = QPlainTextEdit()
-        self.mail_summary.setReadOnly(True)
-        self.mail_summary.setPlaceholderText("Select a mail to see why it received its score.")
-        self.mail_summary.setMinimumHeight(120)
-        splitter.addWidget(self.mail_summary)
-        splitter.setStretchFactor(0, 4)
-        splitter.setStretchFactor(1, 1)
-        layout.addWidget(splitter, 1)
-
-        self._mail_scores: dict[int, Any] = {}
-        return page
-
-    def load_mails_data(self, *_args: Any) -> None:
-        """Fill the mail list from the database (filters + search + risk scores)."""
-        db = self.get_db()
-        try:
-            stored = db.get_email_count()
-            self.mail_table.setRowCount(0)
-            self.mail_summary.clear()
-            self._mail_scores = {}
-            if stored == 0:
-                self.mail_count_label.setText("No mails stored yet - scan a folder first")
-                return
-
-            query = self.mail_search.text()
-            flag = self.mail_filter.currentData() or "all"
-            matching = db.count_emails(query, flag)
-            rows = db.search_emails(query, flag, limit=MAIL_PAGE_SIZE)
-            scores = score_emails(self.scorer, db, rows)
-            rows.sort(key=lambda r: (-scores[int(r["id"])].score, -int(r["id"])))
-            self._mail_scores = scores
-            self.populate_mail_table(rows, scores)
-
-            shown = len(rows)
-            suffix = f"  (showing the {shown} most recent)" if matching > shown else ""
-            self.mail_count_label.setText(f"{matching:,} of {stored:,} mails match{suffix}")
-        finally:
-            db.close()
-
-    def populate_mail_table(self, rows: list[dict[str, Any]], scores: dict[int, Any]) -> None:
-        self.mail_table.setRowCount(len(rows))
-        for r, mail in enumerate(rows):
-            score = scores[int(mail["id"])].score
-            try:
-                headers = json.loads(mail.get("headers_json") or "{}")
-            except ValueError:
-                headers = {}
-            subject = mail.get("subject") or headers.get("subject") or "(no subject)"
-            sender = mail.get("from_addr") or headers.get("from_addr") or ""
-            flags = describe_flags(mail)
-
-            badge = QWidget()
-            badge_layout = QHBoxLayout(badge)
-            badge_layout.setContentsMargins(4, 2, 4, 2)
-            badge_layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            badge_layout.addWidget(RiskBadge(severity_from_score(score)))
-            self.mail_table.setCellWidget(r, 0, badge)
-
-            score_item = QTableWidgetItem(f"{score:.0f}/100")
-            score_item.setFont(QFont("Consolas", 9, QFont.Weight.Bold))
-            score_item.setForeground(
-                QColor("#ef4444" if score >= 50 else ("#eab308" if score >= 25 else "#10b981"))
-            )
-            self.mail_table.setItem(r, 1, score_item)
-
-            for col, text in (
-                (2, subject), (3, sender), (4, str(headers.get("date", ""))[:31]), (7, mail.get("filename", "")),
-            ):
-                item = QTableWidgetItem(text)
-                item.setToolTip(text)
-                self.mail_table.setItem(r, col, item)
-            flags_item = QTableWidgetItem(" - ".join(flags))
-            flags_item.setToolTip("\n".join(flags))
-            flags_item.setForeground(QColor("#f59e0b"))
-            self.mail_table.setItem(r, 5, flags_item)
-            self.mail_table.setItem(r, 6, QTableWidgetItem(str(mail.get("attach_count", 0) or "")))
-            self.mail_table.item(r, 2).setData(Qt.ItemDataRole.UserRole, mail)
-
-    def on_mail_selection_changed(self) -> None:
-        """Show the verdict and the score breakdown of the selected mail."""
-        model = self.mail_table.selectionModel()
-        rows = model.selectedRows() if model else []
-        if not rows:
-            self.mail_summary.clear()
-            return
-        mail = self.mail_table.item(rows[0].row(), 2).data(Qt.ItemDataRole.UserRole)
-        result = self._mail_scores.get(int(mail["id"]))
-        if result is None:
-            return
-        lines = [
-            f"{mail.get('subject') or '(no subject)'}",
-            f"From: {mail.get('from_addr', '')}    File: {mail.get('filename', '')}",
-            f"Verdict: {severity_from_score(result.score)}  -  score {result.score:.0f}/100",
-            "",
-        ]
-        flags = describe_flags(mail)
-        if flags:
-            lines.append("Flags: " + "; ".join(flags))
-        if result.breakdown:
-            lines.append("Why this score:")
-            lines += [f"  +{f.points:.1f}  {f.factor}: {f.reason}" for f in result.breakdown]
-        else:
-            lines.append("No risk factors found for this mail.")
-        if result.behaviour_tags:
-            lines.append("Behaviour tags: " + ", ".join(result.behaviour_tags))
-        self.mail_summary.setPlainText("\n".join(lines))
 
     def format_scan_problems(self) -> str:
-        """Plain-text report of the files the last scan did not ingest."""
+        """Plain-text report of the files the last scan could not read."""
         lines = [f"{p.get('kind', '?'):<10} {p.get('name', '')}  -  {p.get('reason', '')}"
                  for p in self.last_scan_problems]
         hidden = self.last_scan_problems_total - len(self.last_scan_problems)
@@ -3868,11 +2460,11 @@ class DashboardWindow(QMainWindow):
     def show_scan_issues(self) -> None:
         """Show which files of the last scan were skipped or failed, and why."""
         dialog = QDialog(self)
-        dialog.setWindowTitle("Files not ingested")
+        dialog.setWindowTitle("Files not read")
         dialog.resize(760, 420)
         layout = QVBoxLayout(dialog)
         layout.addWidget(QLabel(
-            f"{self.last_scan_problems_total} file(s) were not ingested. "
+            f"{self.last_scan_problems_total} file(s) were not read. "
             "Skipped = empty or over the size limit; failed = unreadable or a parsing error."
         ))
         text = QPlainTextEdit()
@@ -3902,30 +2494,20 @@ class DashboardWindow(QMainWindow):
         self.analyze_button.setText("Select .eml Folder && Analyze")
 
         if result:
-            scanned = result.get("emails_scanned", 0)
             new = result.get("emails_new", 0)
             duplicate = result.get("emails_duplicate", 0)
             skipped = result.get("files_skipped", 0)
             failed = result.get("files_failed", 0)
-            iocs = result.get("iocs_found", 0)
             cancelled = result.get("cancelled", False)
             status = "Cancelled" if cancelled else "Complete"
-            message = (
-                f"Scan {status}: {scanned} emails read ({new} new, {duplicate} already stored), "
-                f"{iocs} new IOCs."
-            )
+            message = f"Scan {status}: {new} emails read"
+            if duplicate:
+                message += f" ({duplicate} duplicate files skipped)"
+            message += "."
             if skipped or failed:
-                message += f" {skipped} files skipped, {failed} failed - see 'Files not ingested'."
+                message += f" {skipped} files skipped, {failed} failed - see 'Files not read'."
             self.statusBar().showMessage(message, 12000)
             self.last_scan_problems = list(result.get("problems", []))
             self.last_scan_problems_total = int(result.get("problems_total", len(self.last_scan_problems)))
             self.scan_issues_btn.setVisible(bool(self.last_scan_problems_total))
-            self.scan_issues_btn.setText(f"⚠ {self.last_scan_problems_total} files not ingested")
-            # The Dashboard switches to the mails of this load only
-            load_id = result.get("load_id")
-            if load_id is not None:
-                self.current_load_id = int(load_id)
-                self._hidden_ioc_ids = set()
-                self._load_score_cache = None
-                self._mail_risk_cache = None
-            self.refresh_all_data()
+            self.scan_issues_btn.setText(f"⚠ {self.last_scan_problems_total} files not read")
