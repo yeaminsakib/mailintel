@@ -19,7 +19,6 @@ from __future__ import annotations
 import json
 import logging
 import os
-from collections import defaultdict
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -61,11 +60,27 @@ from PyQt6.QtWidgets import (
 from app.graph_view import GraphPage
 from app.workers import EnrichWorker
 from core.correlation import (
-    ENTITY_COLORS,
     Campaign,
     CampaignClusterer,
-    ThreatGraphBuilder,
 )
+from core.correlation.campaign_map import (
+    ALONE_ID,
+    CAMPAIGN_PREFIX,
+    KIND_COLORS,
+    MAIL_COLOR,
+    MAIL_PREFIX,
+    SEVERITY_COLORS,
+    SHARED_PREFIX,
+    CampaignView,
+    build_campaign_map,
+    build_campaign_views,
+    findings,
+    mail_evidence,
+    mail_sender,
+    mail_subject,
+    parse_shared_node_id,
+)
+from core.correlation.campaign_map import MORE_PREFIX as CMAP_MORE_PREFIX
 from core.correlation.flows import (
     COLORS as FLOW_COLORS,
 )
@@ -130,11 +145,11 @@ BROWSE = "__browse__"
 #: Page indexes of the navigation (order of the pages in the stacked widget).
 PAGE_DASH, PAGE_GRAPH, PAGE_INTEL, PAGE_CONFIG = 0, 1, 2, 3
 
-#: Graph page views: (label, key).  "network" is the original entity graph.
+#: Graph page views: (label, key).  "network" is the campaign map.
 GRAPH_VIEW_CHOICES: list[tuple[str, str]] = [
     ("IP  →  Recipients", "ip"),
     ("Domain  →  Recipients", "domain"),
-    ("Full network (old view)", "network"),
+    ("Campaigns  →  what they share", "network"),
 ]
 
 
@@ -202,8 +217,8 @@ class DashboardWindow(QMainWindow):
         self.scorer = RiskScorer()
         self.mitre_mapper = MitreMapper()
         self.clusterer = CampaignClusterer(risk_scorer=self.scorer)
-        self.graph_builder = ThreatGraphBuilder(risk_scorer=self.scorer)
         self._current_campaigns: list[Campaign] = []
+        self._campaign_views: list[CampaignView] = []
         # Files the last scan skipped or failed on (shown via "Files not ingested")
         self.last_scan_problems: list[dict[str, str]] = []
         self.last_scan_problems_total: int = 0
@@ -1336,7 +1351,7 @@ class DashboardWindow(QMainWindow):
         self.graph_campaign_label = camp_lbl
 
         self.graph_campaign_combo = QComboBox()
-        self.graph_campaign_combo.addItem("All Campaigns (Corpus Wide)", "all")
+        self.graph_campaign_combo.addItem("All campaigns", "all")
         self.graph_campaign_combo.setFixedHeight(30)
         self.graph_campaign_combo.currentIndexChanged.connect(self.on_graph_filter_changed)
         fb_layout.addWidget(self.graph_campaign_combo, 3)
@@ -1356,13 +1371,12 @@ class DashboardWindow(QMainWindow):
         legend_lbl.setStyleSheet("color: #64748b; font-size: 11px; font-weight: 700;")
         legend_row.addWidget(legend_lbl)
 
+        # Indicator boxes name their kind inside the box; the legend only explains colours.
         legends = [
-            ("Email", ENTITY_COLORS["email"]),
-            ("Sender", ENTITY_COLORS["sender"]),
-            ("Domain", ENTITY_COLORS["domain"]),
-            ("IP", ENTITY_COLORS["ip"]),
-            ("Hash", ENTITY_COLORS["hash"]),
-            ("URL", ENTITY_COLORS["url"]),
+            ("High risk campaign", SEVERITY_COLORS["HIGH"]),
+            ("Medium", SEVERITY_COLORS["MEDIUM"]),
+            ("Low", SEVERITY_COLORS["LOW"]),
+            ("Mail", MAIL_COLOR),
         ]
         self._graph_network_legend: list[QLabel] = []
         for name, col in legends:
@@ -1494,8 +1508,8 @@ class DashboardWindow(QMainWindow):
                 f"color: {FLOW_COLORS[mode]}; font-size: 11px; font-weight: 700; margin-right: 4px;")
             self.graph_refresh_btn.setText("↻ Refresh")
         else:
-            self.graph_title_label.setText("Threat Entity Relationship Graph")
-            self.graph_refresh_btn.setText("↻ Refresh Correlation")
+            self.graph_title_label.setText("Campaigns: which mails belong together, and why")
+            self.graph_refresh_btn.setText("↻ Refresh")
 
     def on_graph_view_changed(self) -> None:
         """Switching between IP / Domain / network view rebuilds the graph."""
@@ -1724,82 +1738,64 @@ class DashboardWindow(QMainWindow):
         self.graph_focus_combo.blockSignals(False)
 
     def _load_network_graph(self) -> None:
-        """Cluster the newest mails of the chosen file into campaigns and draw the entity network."""
+        """Group the newest mails of the chosen file into campaigns and draw the campaign map."""
         session = self._graph_session
         emails = session.mails[-NETWORK_MAX_EMAILS:] if session is not None else []
         if session is None or not emails:
+            self._current_campaigns = []
+            self._campaign_views = []
+            self._fill_campaign_combo()
             self.graph_stats_label.setText(self._graph_read_error or NO_SCAN_TEXT)
             self._show_graph_html("")
             return
-        email_ids = [int(e["id"]) for e in emails]
-        email_iocs_map = session.iocs_by_mail(email_ids)
-
-        # Cluster emails into campaigns via shared IOCs, sender infrastructure, and TF-IDF
+        email_iocs_map = session.iocs_by_mail([int(e["id"]) for e in emails])
+        # Campaigns = mails linked by the same sender, sending server, link, attachment or subject
         self._current_campaigns = self.clusterer.cluster_emails(emails, email_iocs_map)
-
-        # Populate campaign combo box
-        self.graph_campaign_combo.blockSignals(True)
-        self.graph_campaign_combo.clear()
-        self.graph_campaign_combo.addItem("All Campaigns (Corpus Wide)", "all")
-        for c in self._current_campaigns:
-            self.graph_campaign_combo.addItem(
-                f"{c.campaign_id}: {c.name} ({len(c.email_ids)} emails)", c.campaign_id
-            )
-        self.graph_campaign_combo.blockSignals(False)
-
-        self._cached_emails = emails
-        self._cached_iocs_map = email_iocs_map
-        self._cached_attachments_map = session.attachments_by_mail(email_ids)
-
+        self._campaign_views = build_campaign_views(self._current_campaigns, emails, email_iocs_map)
+        self._campaign_evidence = {int(m["id"]): mail_evidence(m, email_iocs_map.get(int(m["id"]), []))
+                                   for m in emails}
+        self._fill_campaign_combo()
         self._render_active_graph()
 
+    def _fill_campaign_combo(self) -> None:
+        """"All campaigns" plus every campaign of two or more mails, biggest first."""
+        previous = self.graph_campaign_combo.currentData()
+        self.graph_campaign_combo.blockSignals(True)
+        self.graph_campaign_combo.clear()
+        self.graph_campaign_combo.addItem("All campaigns", "all")
+        for view in self._campaign_views:
+            if view.size > 1:
+                c = view.campaign
+                self.graph_campaign_combo.addItem(
+                    f"{c.campaign_id}  ·  {view.size} mails  ·  {c.severity}  ·  {view.headline()}", c.campaign_id)
+        index = self.graph_campaign_combo.findData(previous) if previous else -1
+        self.graph_campaign_combo.setCurrentIndex(max(0, index))
+        self.graph_campaign_combo.blockSignals(False)
+
+    def _campaign_view(self, campaign_id: str) -> CampaignView | None:
+        return next((v for v in self._campaign_views if v.campaign.campaign_id == campaign_id), None)
+
     def _render_active_graph(self) -> None:
-        """Draw the selected view (mail flow or the old entity network)."""
+        """Draw the selected view (mail flow or the campaign map)."""
         if self._graph_mode() != "network":
             self._render_flow_graph()
             return
-        if not hasattr(self, "_cached_emails"):
+        views = self._campaign_views
+        if not views:
             return
-
-        camp_filter = self.graph_campaign_combo.currentData() or "all"
-        max_nodes = NETWORK_MAX_NODES
-
-        if camp_filter != "all":
-            selected_camp = next((c for c in self._current_campaigns if c.campaign_id == camp_filter), None)
-            if selected_camp:
-                filter_eids = set(selected_camp.email_ids)
-                active_emails = [e for e in self._cached_emails if e["id"] in filter_eids]
-            else:
-                active_emails = self._cached_emails
+        focus = self.graph_campaign_combo.currentData() or "all"
+        groups = [v for v in views if v.size > 1]
+        alone = sum(v.size for v in views if v.size == 1)
+        total = sum(v.size for v in views)
+        view = self._campaign_view(focus) if focus != "all" else None
+        if view is not None:
+            text = (f"{view.campaign.campaign_id}: {view.size} mails, {view.campaign.severity} risk  |  "
+                    f"{view.headline()}  |  left: campaign, middle: what the mails share, right: the mails")
         else:
-            active_emails = self._cached_emails
-
-        # Build NetworkX graph
-        g = self.graph_builder.build_graph(
-            emails=active_emails,
-            email_iocs_map=self._cached_iocs_map,
-            campaigns=self._current_campaigns,
-            max_nodes=max_nodes,
-            email_attachments_map=self._cached_attachments_map,
-        )
-
-        total_nodes = g.number_of_nodes()
-        total_edges = g.number_of_edges()
-        total_camps = len(self._current_campaigns)
-
-        type_counts: dict[str, int] = defaultdict(int)
-        for _, data in g.nodes(data=True):
-            type_counts[data.get("entity_type", "other")] += 1
-
-        # Real node/cluster counts in the header instead of hardcoded text
-        self.graph_stats_label.setText(
-            f"Active Graph: {total_nodes} Nodes • {total_edges} Edges • {total_camps} Campaigns Clustered "
-            f"({type_counts['email']} Emails, {type_counts['sender']} Senders, "
-            f"{type_counts['ip']} IPs, {type_counts['domain']} Domains, "
-            f"{type_counts['hash']} Hashes, {type_counts['url']} URLs)"
-        )
-
-        self._show_graph_html(self.graph_builder.generate_html())
+            text = (f"{len(groups)} campaigns  |  {total - alone} of {total} mails linked  |  "
+                    f"{alone} stand alone  |  pick a campaign above to see its mails")
+        self.graph_stats_label.setText(text)
+        self._show_graph_html(build_campaign_map(views, focus).to_html())
 
     def _render_flow_graph(self) -> None:
         """The chosen sender (left) → its recipients (right), box label = number of mails."""
@@ -1841,207 +1837,118 @@ class DashboardWindow(QMainWindow):
         self.on_graph_node_deselected()
 
     def on_graph_node_clicked(self, node_id: str) -> None:
-        """Populate the details drawer when a user clicks any node in the pyvis graph."""
+        """Fill the details panel for the clicked box."""
         if node_id.startswith((SENDER_PREFIX, RECIPIENT_PREFIX, MORE_PREFIX)):
             self._show_flow_details(node_id)
             return
-        details = self.graph_builder.get_node_details(node_id)
-        if not details:
-            return
+        if node_id.startswith(("cmap-", )):
+            self._show_campaign_details(node_id)
 
+    def _drawer_badge(self, text: str, color: str) -> None:
+        badge = self._flow_heading(text)
+        badge.setStyleSheet(f"color: {color}; font-size: 11px; font-weight: 800;")
+        self.graph_drawer_vbox.addWidget(badge)
+
+    def _drawer_value(self, text: str, mono: bool = False) -> None:
+        value = QLabel(text)
+        value.setTextFormat(Qt.TextFormat.PlainText)
+        value.setWordWrap(True)
+        face = " font-family: Consolas, monospace;" if mono else ""
+        value.setStyleSheet(f"color: #f1f5f9; font-size: 14px; font-weight: 800;{face}")
+        self.graph_drawer_vbox.addWidget(value)
+
+    def _drawer_mail_table(self, mails: list[dict[str, Any]], title: str) -> None:
+        self.graph_drawer_vbox.addWidget(self._flow_heading(title))
+        self.graph_drawer_vbox.addWidget(self._flow_table(
+            ["Subject", "From"],
+            [(mail_subject(m) or str(m.get("filename") or "(no subject)"),
+              (s if len(s := mail_sender(m)) <= 28 else s[:27] + "…")) for m in mails[:300]],
+            max_height=360))
+
+    def _show_campaign_details(self, node_id: str) -> None:
+        """Details panel for a campaign, a shared indicator, a mail or the stand-alone box."""
         if not self.graph_drawer.isVisible():
             self.set_graph_drawer_visible(True)
+        self._clear_graph_drawer()
+        box = self.graph_drawer_vbox
 
-        while self.graph_drawer_vbox.count():
-            item = self.graph_drawer_vbox.takeAt(0)
-            widget = item.widget()
-            if widget:
-                widget.deleteLater()
+        if node_id == ALONE_ID:
+            alone = [v.mails[0] for v in self._campaign_views if v.size == 1]
+            self._drawer_badge("STAND-ALONE MAILS", "#94a3b8")
+            self._drawer_value(f"{len(alone)} mails share nothing with any other mail")
+            self._drawer_mail_table(alone, f"MAILS ({len(alone)})")
+        elif node_id.startswith(CAMPAIGN_PREFIX) or node_id.startswith(CMAP_MORE_PREFIX):
+            cid = node_id.split(":", 1)[1]
+            view = self._campaign_view(cid)
+            if view is None:
+                return
+            c = view.campaign
+            self._drawer_badge(f"CAMPAIGN  ·  {c.severity} RISK ({c.risk_score:.0f})",
+                               SEVERITY_COLORS.get(c.severity, "#94a3b8"))
+            self._drawer_value(f"{c.campaign_id}: {view.size} mails")
+            reason = QLabel(view.headline())
+            reason.setTextFormat(Qt.TextFormat.PlainText)
+            reason.setWordWrap(True)
+            reason.setStyleSheet("color: #cbd5e1; font-size: 12px;")
+            box.addWidget(reason)
+            if view.shared:
+                box.addWidget(self._flow_heading("WHY THESE MAILS BELONG TOGETHER (shared by ≥ 2 mails)"))
+                box.addWidget(self._flow_table(
+                    ["Shared indicator", "Mails"],
+                    [(f"{ev.kind}: {ev.value}", f"{len(ev.mail_ids)} / {view.size}") for ev in view.shared]))
+            else:
+                box.addWidget(self._flow_heading("Linked only by a look-alike subject"))
+            if focus_btn := self._focus_campaign_button(c.campaign_id):
+                box.addWidget(focus_btn)
+            self._drawer_mail_table(view.mails, f"MAILS ({view.size})")
+        elif node_id.startswith(SHARED_PREFIX):
+            cid, key = parse_shared_node_id(node_id)
+            view = self._campaign_view(cid)
+            if view is None:
+                return
+            kind, _, _value = key.partition("|")
+            ev = next((e for e in view.shared if e.key == key), None)
+            mails = view.mails_with(key) if ev else view.mails
+            value = ev.value if ev else (mail_subject(view.mails[0]) or "(no subject)")
+            self._drawer_badge(kind.upper() or "SHARED", KIND_COLORS.get(kind, "#94a3b8"))
+            self._drawer_value(value, mono=True)
+            box.addWidget(self._flow_heading(f"In {len(mails)} of the {view.size} mails of {cid}"))
+            if ev:
+                buttons = QHBoxLayout()
+                copy_btn = QPushButton("📋 Copy")
+                copy_btn.clicked.connect(lambda: QApplication.clipboard().setText(value))
+                defang_btn = QPushButton("🛡️ Copy defanged")
+                defang_btn.clicked.connect(lambda: QApplication.clipboard().setText(defang(value)))
+                buttons.addWidget(copy_btn)
+                buttons.addWidget(defang_btn)
+                box.addLayout(buttons)
+            self._drawer_mail_table(mails, f"MAILS WITH IT ({len(mails)})")
+        elif node_id.startswith(MAIL_PREFIX):
+            mid = int(node_id[len(MAIL_PREFIX):])
+            mail = next((m for v in self._campaign_views for m in v.mails if int(m["id"]) == mid), None)
+            if mail is None:
+                return
+            self._drawer_badge("MAIL", MAIL_COLOR)
+            self._drawer_value(mail_subject(mail) or "(no subject)")
+            box.addWidget(self._flow_table(["Field", "Value"], [
+                ("From", mail_sender(mail)), ("File", str(mail.get("filename") or "")),
+                ("Sending IP", str(mail.get("first_hop_ip") or "-"))]))
+            ev = getattr(self, "_campaign_evidence", {}).get(mid, {})
+            box.addWidget(self._flow_heading("WHAT THIS MAIL CONTAINS"))
+            box.addWidget(self._flow_table(["Kind", "Value"], [(k, v) for k, v in ev.values()], max_height=300))
+        box.addStretch()
 
-        # 1. Type Badge & Risk Severity Badge
-        top_row = QHBoxLayout()
-        type_badge = QLabel(f" {details.entity_type.upper()} ")
-        col = ENTITY_COLORS.get(details.entity_type, "#94a3b8")
-        type_badge.setStyleSheet(f"""
-            background-color: rgba(255, 255, 255, 0.08);
-            color: {col};
-            border: 1px solid {col};
-            border-radius: 5px;
-            font-size: 11px;
-            font-weight: 800;
-            padding: 3px 8px;
-        """)
-        top_row.addWidget(type_badge)
-        top_row.addStretch()
-        top_row.addWidget(RiskBadge(details.severity))
-        self.graph_drawer_vbox.addLayout(top_row)
-
-        # 2. Entity Value / Identifier with Copy Buttons
-        val_box = QFrame()
-        val_box.setStyleSheet("background-color: #1a1d24; border: 1px solid #2a3242; border-radius: 8px; padding: 10px;")
-        vb_layout = QVBoxLayout(val_box)
-        vb_layout.setContentsMargins(10, 8, 10, 8)
-        vb_layout.setSpacing(6)
-
-        val_title = QLabel(details.label)
-        val_title.setStyleSheet("color: #f1f5f9; font-size: 14px; font-weight: 800;")
-        val_title.setWordWrap(True)
-        vb_layout.addWidget(val_title)
-
-        if details.value and details.value != details.label:
-            val_sub = QLabel(details.value)
-            val_sub.setStyleSheet("color: #94a3b8; font-size: 11px; font-family: monospace;")
-            val_sub.setWordWrap(True)
-            vb_layout.addWidget(val_sub)
-
-        btn_row = QHBoxLayout()
-        btn_row.setSpacing(8)
-
-        copy_btn = QPushButton("📋 Copy Value")
-        copy_btn.setFixedHeight(28)
-        copy_btn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
-        copy_btn.setStyleSheet("""
-            QPushButton {
-                background-color: #202530; color: #94a3b8;
-                border: 1px solid #2a3242; border-radius: 5px; font-size: 11px; font-weight: 600;
-            }
-            QPushButton:hover { background-color: #2a3242; color: #ffffff; }
-        """)
-        copy_btn.clicked.connect(lambda: QApplication.clipboard().setText(details.value))
-        btn_row.addWidget(copy_btn)
-
-        if details.entity_type in ("ip", "domain", "url", "hash"):
-            defang_btn = QPushButton("🛡️ Copy Defanged")
-            defang_btn.setFixedHeight(28)
-            defang_btn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
-            defang_btn.setStyleSheet("""
-                QPushButton {
-                    background-color: #202530; color: #00f0ff;
-                    border: 1px solid rgba(0, 240, 255, 0.4); border-radius: 5px; font-size: 11px; font-weight: 600;
-                }
-                QPushButton:hover { background-color: rgba(0, 240, 255, 0.15); color: #ffffff; }
-            """)
-            defang_btn.clicked.connect(lambda: QApplication.clipboard().setText(defang(details.value)))
-            btn_row.addWidget(defang_btn)
-
-        vb_layout.addLayout(btn_row)
-        self.graph_drawer_vbox.addWidget(val_box)
-
-        # 3. Risk Assessment Section
-        risk_frame = QFrame()
-        risk_frame.setStyleSheet("background-color: #1a1d24; border: 1px solid #2a3242; border-radius: 8px; padding: 10px;")
-        rf_layout = QVBoxLayout(risk_frame)
-        rf_layout.setContentsMargins(10, 8, 10, 8)
-        rf_layout.setSpacing(6)
-
-        rf_hdr = QLabel(f"Risk Score: {details.risk_score:.1f} / 100")
-        rf_hdr.setStyleSheet("color: #e2e8f0; font-size: 12px; font-weight: 700;")
-        rf_layout.addWidget(rf_hdr)
-
-        pbar = QProgressBar()
-        pbar.setRange(0, 100)
-        pbar.setValue(int(details.risk_score))
-        pbar.setFixedHeight(8)
-        pbar.setTextVisible(False)
-        bar_col = "#ef4444" if details.risk_score >= 75 else "#f97316" if details.risk_score >= 50 else "#eab308" if details.risk_score >= 25 else "#10b981"
-        pbar.setStyleSheet(f"""
-            QProgressBar {{ background-color: #222836; border-radius: 4px; border: none; }}
-            QProgressBar::chunk {{ background-color: {bar_col}; border-radius: 4px; }}
-        """)
-        rf_layout.addWidget(pbar)
-        self.graph_drawer_vbox.addWidget(risk_frame)
-
-        # 4. Associated Campaigns
-        if details.campaign_ids:
-            camp_frame = QFrame()
-            camp_frame.setStyleSheet("background-color: #1a1d24; border: 1px solid #2a3242; border-radius: 8px; padding: 10px;")
-            cf_layout = QVBoxLayout(camp_frame)
-            cf_layout.setContentsMargins(10, 8, 10, 8)
-            cf_layout.setSpacing(6)
-
-            cf_hdr = QLabel("Associated Campaign(s)")
-            cf_hdr.setStyleSheet("color: #94a3b8; font-size: 11px; font-weight: 700; text-transform: uppercase;")
-            cf_layout.addWidget(cf_hdr)
-
-            tags_layout = QHBoxLayout()
-            tags_layout.setSpacing(6)
-            for cid in details.campaign_ids:
-                tag = QLabel(cid)
-                tag.setStyleSheet("""
-                    background-color: rgba(0, 240, 255, 0.15);
-                    color: #00f0ff;
-                    border: 1px solid rgba(0, 240, 255, 0.4);
-                    border-radius: 4px;
-                    font-size: 11px;
-                    font-weight: 700;
-                    padding: 2px 6px;
-                """)
-                tags_layout.addWidget(tag)
-            tags_layout.addStretch()
-            cf_layout.addLayout(tags_layout)
-            self.graph_drawer_vbox.addWidget(camp_frame)
-
-        # 5. Metadata Context
-        if details.metadata:
-            meta_frame = QFrame()
-            meta_frame.setStyleSheet("background-color: #1a1d24; border: 1px solid #2a3242; border-radius: 8px; padding: 10px;")
-            mf_layout = QVBoxLayout(meta_frame)
-            mf_layout.setContentsMargins(10, 8, 10, 8)
-            mf_layout.setSpacing(6)
-
-            mf_hdr = QLabel("Entity Context")
-            mf_hdr.setStyleSheet("color: #94a3b8; font-size: 11px; font-weight: 700; text-transform: uppercase;")
-            mf_layout.addWidget(mf_hdr)
-
-            for k, v in details.metadata.items():
-                if v and not isinstance(v, (dict, list)):
-                    row = QHBoxLayout()
-                    lbl_k = QLabel(k.replace('_', ' ').capitalize() + ":")
-                    lbl_k.setStyleSheet("color: #64748b; font-size: 11px;")
-                    lbl_v = QLabel(str(v))
-                    lbl_v.setStyleSheet("color: #cbd5e1; font-size: 11px; font-weight: 600;")
-                    lbl_v.setWordWrap(True)
-                    row.addWidget(lbl_k)
-                    row.addWidget(lbl_v, 1)
-                    mf_layout.addLayout(row)
-            self.graph_drawer_vbox.addWidget(meta_frame)
-
-        # 6. Connected Entities List
-        conn_frame = QFrame()
-        conn_frame.setStyleSheet("background-color: #1a1d24; border: 1px solid #2a3242; border-radius: 8px; padding: 10px;")
-        con_layout = QVBoxLayout(conn_frame)
-        con_layout.setContentsMargins(10, 8, 10, 8)
-        con_layout.setSpacing(8)
-
-        con_hdr = QLabel(f"Connected Entities ({details.degree})")
-        con_hdr.setStyleSheet("color: #94a3b8; font-size: 11px; font-weight: 700; text-transform: uppercase;")
-        con_layout.addWidget(con_hdr)
-
-        for conn in details.connected_nodes[:15]:
-            c_row = QHBoxLayout()
-            c_row.setSpacing(6)
-            c_type = conn["type"]
-            c_col = ENTITY_COLORS.get(c_type, "#94a3b8")
-
-            rel_lbl = QLabel(conn["relationship"])
-            rel_lbl.setStyleSheet("color: #64748b; font-size: 10px; font-weight: 700;")
-            c_row.addWidget(rel_lbl)
-
-            lbl_node = QLabel(conn["label"])
-            lbl_node.setStyleSheet(f"color: {c_col}; font-size: 11px; font-weight: 600;")
-            lbl_node.setWordWrap(True)
-            c_row.addWidget(lbl_node, 1)
-
-            c_row.addWidget(RiskBadge(conn["severity"]))
-            con_layout.addLayout(c_row)
-
-        if len(details.connected_nodes) > 15:
-            more_lbl = QLabel(f"+ {len(details.connected_nodes) - 15} additional connections")
-            more_lbl.setStyleSheet("color: #64748b; font-size: 10px; font-style: italic;")
-            con_layout.addWidget(more_lbl)
-
-        self.graph_drawer_vbox.addWidget(conn_frame)
-        self.graph_drawer_vbox.addStretch()
+    def _focus_campaign_button(self, campaign_id: str) -> QPushButton | None:
+        """"Show only this campaign" (when the map shows all campaigns)."""
+        if self.graph_campaign_combo.currentData() == campaign_id:
+            return None
+        index = self.graph_campaign_combo.findData(campaign_id)
+        if index < 0:
+            return None
+        btn = QPushButton("🔍 Show only this campaign and its mails")
+        btn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        btn.clicked.connect(lambda: self.graph_campaign_combo.setCurrentIndex(index))
+        return btn
 
     def on_graph_node_deselected(self) -> None:
         """Reset drawer when no node is selected or on background click."""
@@ -2056,8 +1963,17 @@ class DashboardWindow(QMainWindow):
             hint = (f"Click a sending {what} (left) to see every address it mailed and how many mails each "
                     f"got, plus the mails themselves. Click a recipient (right) to see who mailed it.")
         else:
-            hint = ("Click any node in the graph (email, sender, IP, domain, hash, or URL) "
-                    "to inspect risk scoring breakdown, multi-signal correlations, and linked infrastructure.")
+            lines = findings(self._campaign_views)
+            if lines:
+                self.graph_drawer_vbox.addWidget(self._flow_heading("WHAT THIS GRAPH TELLS YOU"))
+                for line in lines:
+                    item = QLabel("•  " + line)
+                    item.setTextFormat(Qt.TextFormat.PlainText)
+                    item.setWordWrap(True)
+                    item.setStyleSheet("color: #e2e8f0; font-size: 12px; line-height: 1.4;")
+                    self.graph_drawer_vbox.addWidget(item)
+            hint = ("Click a campaign (left) for its mails and the reasons they belong together, "
+                    "a shared indicator (middle) for the mails that carry it, or a mail (right) for its details.")
         self.graph_drawer_empty = QLabel(hint)
         self.graph_drawer_empty.setStyleSheet("color: #64748b; font-size: 13px; line-height: 1.5;")
         self.graph_drawer_empty.setWordWrap(True)

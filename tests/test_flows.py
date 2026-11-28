@@ -260,10 +260,10 @@ class TestGraphPage:
         window.clean_dashboard()
         assert "Nothing to draw yet" in window.graph_stats_label.text()
 
-    def test_old_network_view_still_available(self, flow_session: ScanSession, qtbot) -> None:
+    def test_campaign_view_is_available(self, flow_session: ScanSession, qtbot) -> None:
         window = self._open(flow_session, qtbot)
         window.graph_view_combo.setCurrentIndex(window.graph_view_combo.findData("network"))
-        assert "Active Graph:" in window.graph_stats_label.text()
+        assert "campaign" in window.graph_stats_label.text()
         assert window.graph_focus_combo.isHidden() and not window.graph_campaign_combo.isHidden()
 
     def test_nothing_scanned(self, qtbot) -> None:

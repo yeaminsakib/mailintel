@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from app.dashboard import PAGE_GRAPH, DashboardWindow
+from app.dashboard import DashboardWindow
 from core.parser.models import AuthResults, HeaderInfo, ParsedEmail
 from core.scan import ScanSession
 from core.scoring import RiskScorer, email_flag_inputs, score_emails
@@ -151,15 +151,3 @@ class TestMailScore:
         for expected in ("display_name_spoof", "return_path_mismatch", "subject_lure", "urgent wording"):
             assert expected in text
 
-    def test_graph_node_uses_the_same_flags(self, seeded: ScanSession, qtbot) -> None:
-        window = DashboardWindow()
-        qtbot.addWidget(window)
-        window.show_scan(seeded)
-        # these checks are about the old entity-network view (no longer the default)
-        window.graph_view_combo.setCurrentIndex(window.graph_view_combo.findData("network"))
-        window.select_nav_button(PAGE_GRAPH)
-        scores = {d["label"]: d["risk_score"] for _, d in window.graph_builder.graph.nodes(data=True)
-                  if d.get("entity_type") == "email"}
-        flagged = next(v for k, v in scores.items() if k.startswith("Urgent"))
-        plain = next(v for k, v in scores.items() if k.startswith("Minutes"))
-        assert flagged >= 19 and flagged > plain

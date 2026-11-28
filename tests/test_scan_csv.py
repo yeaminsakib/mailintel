@@ -208,11 +208,12 @@ class TestGraphFiles:
         window = self._window(qtbot)
         window.graph_view_combo.setCurrentIndex(window.graph_view_combo.findData("network"))
         window.select_nav_button(PAGE_GRAPH)
-        types = {d.get("entity_type") for _, d in window.graph_builder.graph.nodes(data=True)}
-        assert {"email", "domain"} <= types                                   # indicators came from the file
+        (view,) = window._campaign_views                                     # both mails: one campaign
+        kinds = {ev.kind for ev in view.shared}
+        assert {"Sending IP", "Sender address", "Sender domain"} <= kinds     # indicators came from the file
         window.graph_ioc_combo.setCurrentIndex(window.graph_ioc_combo.findData(""))   # "(no IOC file)"
-        types = {d.get("entity_type") for _, d in window.graph_builder.graph.nodes(data=True)}
-        assert "url" not in types
+        (view,) = window._campaign_views
+        assert {ev.kind for ev in view.shared} == {"Sending IP"}             # only what the mail file has
 
     def test_a_new_scan_is_selected_and_uses_the_scan_in_memory(self, tmp_path: Path, qtbot) -> None:
         _saved_scan(tmp_path, "monday", "185.220.101.5", "x@evil.org", datetime(2026, 11, 23, 9, 0, 0))

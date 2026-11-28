@@ -26,6 +26,7 @@ from app.dashboard import (
     RiskBadge,
     severity_from_score,
 )
+from core.correlation.campaign_map import ALONE_ID
 from core.scan import ScanSession, scan_folder
 
 _FIXTURES = Path(__file__).parent / "fixtures"
@@ -191,16 +192,18 @@ def test_graph_page_network_view_and_drawer(window):
     window.graph_view_combo.setCurrentIndex(window.graph_view_combo.findData("network"))
     window.select_nav_button(PAGE_GRAPH)
 
-    # Header stats label must show real active graph counts (not hardcoded static text)
-    assert "Active Graph:" in window.graph_stats_label.text()
-    assert "Campaigns Clustered" in window.graph_stats_label.text()
+    # one mail: no campaign, it stands alone
+    assert window.graph_stats_label.text().startswith("0 campaigns")
+    assert "1 stand alone" in window.graph_stats_label.text()
     assert window.graph_web_view is not None
-    assert window.graph_builder.graph.number_of_nodes() > 0
+    assert len(window._campaign_views) == 1
 
-    window.on_graph_node_clicked("email_1")
-    assert window.graph_drawer_vbox.count() > 1
-    window.on_graph_node_deselected()
-    assert window.graph_drawer_vbox.count() == 2
+    window.on_graph_node_clicked(ALONE_ID)
+    assert window.graph_drawer_vbox.count() > 2
+    window.on_graph_node_deselected()                       # findings + hint
+    labels = [window.graph_drawer_vbox.itemAt(i).widget() for i in range(window.graph_drawer_vbox.count())]
+    texts = " ".join(w.text() for w in labels if w is not None)
+    assert "WHAT THIS GRAPH TELLS YOU" in texts and "no campaigns" in texts
 
 
 def test_graph_page_without_a_scan(qapp):

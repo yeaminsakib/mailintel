@@ -84,7 +84,7 @@ flowchart TD
 - **Campaign Clustering & Graph Visualization**:
   - Unsupervised clustering of related email attacks using shared IOCs, infrastructure, and TF-IDF subject cosine similarity.
   - **Mail-flow graph** (default Graph view): from a sending IP or sending domain of the scan to the recipient addresses it mailed, with the number of mails per recipient; pick the sender from the list (busiest first); click a node for the full recipient and mail list.
-  - Interactive attack graph rendered with PyVis and NetworkX in PyQt6 WebEngine (the "Full network" view).
+  - Campaign map rendered with PyVis in PyQt6 WebEngine: each campaign on the left, only the indicators its mails share (sending IP, sender, link domain, attachment) in the middle, and its mails on the right, plus plain-language findings in the side panel. Relays of the receiving mailbox never link mails.
 
 ---
 
@@ -189,7 +189,7 @@ python main.py
 
 ### Dashboard Capabilities:
 - **Dash View**: KPI cards for the current scan, the IOC table with IOC risk and mail risk (HIGH / LOW), and the full mail an indicator came from. **Clean All** clears the screen (the saved CSV files stay).
-- **Graph View**: pick a saved **Mail file** and **IOC file** (each list shows every saved file, newest first, and ends with **Browse...** to open a file from anywhere; the IOC file with the same time stamp as the mail file is chosen for you). Then Sending IP / domain → recipients with mail counts, or the multi-entity network graph linking emails, senders, domains, IPs, URLs, and attachments.
+- **Graph View**: pick a saved **Mail file** and **IOC file** (each list shows every saved file, newest first, and ends with **Browse...** to open a file from anywhere; the IOC file with the same time stamp as the mail file is chosen for you). Then Sending IP / domain → recipients with mail counts, or **Campaigns → what they share**: which mails belong together and why, with a short written summary in the side panel.
 - **Intel View**: Live feed status, lookups made in this scan, and active MITRE ATT&CK technique tags.
 - **Config View**: Secure API key management (`keyring`), whitelist configuration, and score factor tuning.
 

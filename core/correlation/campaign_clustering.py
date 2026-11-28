@@ -21,6 +21,10 @@ from core.scoring.risk_score import RiskScorer
 
 logger = logging.getLogger(__name__)
 
+#: IOC contexts (core.ioc.collect) of the receiving side's relays: later Received
+#: hops and relay host names.  Mails are never linked on them.
+RELAY_CONTEXTS: frozenset[str] = frozenset({"header_ip", "received_host"})
+
 
 def extract_domain_from_email_or_url(val: str) -> str:
     """Extract clean domain from email address, URL, or raw domain string."""
@@ -212,9 +216,14 @@ class CampaignClusterer:
                 itype = (ioc.get("type") or "").strip().lower()
                 if not val:
                     continue
+                all_iocs_by_email[eid].append(ioc)
+                # Relays of the receiving side (later Received hops, relay host names)
+                # are in every mail of a mailbox; linking on them would merge unrelated
+                # spam.  The real sending server is linked below via first_hop_ip.
+                if ioc.get("context") in RELAY_CONTEXTS:
+                    continue
                 ioc_key = f"{itype}:{val}"
                 ioc_to_emails[ioc_key].append(eid)
-                all_iocs_by_email[eid].append(ioc)
 
         for ioc_key, linked_eids in ioc_to_emails.items():
             unique_eids = list(dict.fromkeys(linked_eids))
