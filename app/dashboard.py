@@ -25,8 +25,8 @@ from pathlib import Path
 from typing import Any
 
 import yaml
-from PyQt6.QtCore import QPoint, Qt, QUrl
-from PyQt6.QtGui import QColor, QCursor, QDesktopServices, QFont, QKeySequence, QShortcut
+from PyQt6.QtCore import QPoint, Qt
+from PyQt6.QtGui import QColor, QCursor, QFont, QKeySequence, QShortcut
 from PyQt6.QtWebEngineWidgets import QWebEngineView
 from PyQt6.QtWidgets import (
     QAbstractItemView,
@@ -124,6 +124,8 @@ NETWORK_MAX_NODES: int = 150
 
 #: Graph "Mail file" value for a scan on screen that has no CSV file (saving failed).
 CURRENT_SCAN = "__current__"
+#: Last entry of the Graph "Mail file" / "IOC file" lists: pick a file from anywhere.
+BROWSE = "__browse__"
 
 #: Page indexes of the navigation (order of the pages in the stacked widget).
 PAGE_DASH, PAGE_GRAPH, PAGE_INTEL, PAGE_CONFIG = 0, 1, 2, 3
@@ -1261,14 +1263,19 @@ class DashboardWindow(QMainWindow):
         db_layout.setContentsMargins(16, 8, 16, 8)
         db_layout.setSpacing(12)
         self._graph_newest_file: str | None = None
-        self._graph_extra_files: list[str] = []          # files picked with "Browse..."
+        self._graph_extra_files: list[str] = []          # mail files picked with "Browse..."
+        self._graph_extra_iocs: list[str] = []           # IOC files picked with "Browse..."
+        self._graph_mail_shown: str | None = None        # what the lists showed before "Browse..."
+        self._graph_ioc_shown: str | None = None
         self._graph_loaded: tuple[tuple[str, float, str, float], ScanSession] | None = None
         self._graph_session: ScanSession | None = None
         self._graph_read_error = ""
         file_labels: list[QLabel] = []
         for text, attr, tip in (
-            ("Mail file:", "graph_mail_combo", "Saved scans (mail/ folder), newest first. One row per mail."),
-            ("IOC file:", "graph_ioc_combo", "Indicators of the same scan (ioc/ folder); needed for the network view."),
+            ("Mail file:", "graph_mail_combo",
+             "Saved scans (mail/ folder), newest first. \"Browse...\" at the end picks a file from anywhere."),
+            ("IOC file:", "graph_ioc_combo",
+             "Indicators of a scan (ioc/ folder), needed for the network view. \"Browse...\" picks any file."),
         ):
             lbl = QLabel(text)
             lbl.setStyleSheet("color: #cbd5e1; font-weight: 600; font-size: 12px;")
@@ -1285,18 +1292,7 @@ class DashboardWindow(QMainWindow):
             db_layout.addWidget(lbl)
             db_layout.addWidget(combo, 1)
         self.graph_mail_combo.currentIndexChanged.connect(self.on_graph_mail_file_changed)
-        self.graph_ioc_combo.currentIndexChanged.connect(lambda _i: self.load_graph_data())
-        self.graph_browse_btn = QPushButton("📂 Browse...")
-        self.graph_browse_btn.setToolTip("Pick a mail CSV file from anywhere")
-        self.graph_browse_btn.clicked.connect(self.browse_graph_mail_file)
-        self.graph_folder_btn = QPushButton("📁 Data folder")
-        self.graph_folder_btn.clicked.connect(self.open_data_folder)
-        for btn in (self.graph_browse_btn, self.graph_folder_btn):
-            btn.setFixedHeight(30)
-            btn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
-            btn.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
-            db_layout.addWidget(btn)
-        self.graph_folder_btn.setToolTip(str(data_dir()))
+        self.graph_ioc_combo.currentIndexChanged.connect(self.on_graph_ioc_file_changed)
         layout.addWidget(data_bar)
 
         # 3. Filter & Legend Bar
@@ -1554,6 +1550,8 @@ class DashboardWindow(QMainWindow):
         unsaved = self.session is not None and not self.session.mail_csv and self.session.mail_count > 0
         newest = CURRENT_SCAN if unsaved else (str(mails[0]) if mails else None)
         previous = self.graph_mail_combo.currentData()
+        if previous == BROWSE:
+            previous = self._graph_mail_shown
         if newest != self._graph_newest_file or previous is None:
             wanted = newest
         else:
@@ -1571,8 +1569,10 @@ class DashboardWindow(QMainWindow):
             self.graph_mail_combo.setItemData(self.graph_mail_combo.count() - 1, path, Qt.ItemDataRole.ToolTipRole)
         if self.graph_mail_combo.count() == 0:
             self.graph_mail_combo.addItem("(no saved scan yet)", None)
+        self.graph_mail_combo.addItem("📂  Browse for a mail file...", BROWSE)
         self.graph_mail_combo.setCurrentIndex(max(0, self.graph_mail_combo.findData(wanted)))
         self.graph_mail_combo.blockSignals(False)
+        self._graph_mail_shown = self.graph_mail_combo.currentData()
         self._fill_graph_ioc_combo(iocs, keep=previous == wanted)
 
     def _fill_graph_ioc_combo(self, iocs: list[Path] | None = None, keep: bool = True) -> None:
@@ -1580,12 +1580,14 @@ class DashboardWindow(QMainWindow):
         mail = self.graph_mail_combo.currentData()
         if iocs is None:
             iocs = list_saved()[1]
-        candidates = list(iocs)
+        candidates = list(iocs) + [Path(f) for f in self._graph_extra_iocs if Path(f) not in iocs]
         if mail and mail != CURRENT_SCAN:                     # a browsed file: look in its sibling ioc/ folder
             sibling = Path(mail).parent.parent / "ioc"
             if sibling.is_dir():
                 candidates += [p for p in sibling.glob("iocs_*.csv") if p not in candidates]
         previous = self.graph_ioc_combo.currentData() if keep else None
+        if previous == BROWSE:
+            previous = self._graph_ioc_shown
         match = matching_ioc_file(Path(mail), candidates) if mail and mail != CURRENT_SCAN else None
 
         self.graph_ioc_combo.blockSignals(True)
@@ -1596,42 +1598,78 @@ class DashboardWindow(QMainWindow):
         for path in candidates:
             self.graph_ioc_combo.addItem(f"{stamp_label(path.stem.removeprefix('iocs_'))}   -   {path.name}", str(path))
             self.graph_ioc_combo.setItemData(self.graph_ioc_combo.count() - 1, str(path), Qt.ItemDataRole.ToolTipRole)
+        self.graph_ioc_combo.addItem("📂  Browse for an IOC file...", BROWSE)
         wanted = previous if previous is not None and self.graph_ioc_combo.findData(previous) >= 0 else (
             CURRENT_SCAN if mail == CURRENT_SCAN else (str(match) if match else ""))
         self.graph_ioc_combo.setCurrentIndex(max(0, self.graph_ioc_combo.findData(wanted)))
         self.graph_ioc_combo.blockSignals(False)
+        self._graph_ioc_shown = self.graph_ioc_combo.currentData()
 
     def on_graph_mail_file_changed(self) -> None:
-        """Another mail file: pick its IOC file (same time stamp) and redraw."""
+        """Another mail file: pick its IOC file (same time stamp) and redraw.  "Browse..." asks for a file."""
+        if self.graph_mail_combo.currentData() == BROWSE:
+            self.browse_graph_mail_file()
+            return
+        self._graph_mail_shown = self.graph_mail_combo.currentData()
         self._fill_graph_ioc_combo(keep=False)
         self.load_graph_data(refill=False)
 
-    def browse_graph_mail_file(self) -> None:
-        """Pick a mail CSV file from anywhere (e.g. a copy kept elsewhere)."""
-        path, _ = QFileDialog.getOpenFileName(self, "Choose a mail CSV file", str(data_dir()),
-                                              "Mail files (mails_*.csv);;CSV files (*.csv)")
-        if not path:
+    def on_graph_ioc_file_changed(self) -> None:
+        """Another IOC file: redraw.  "Browse..." asks for a file."""
+        if self.graph_ioc_combo.currentData() == BROWSE:
+            self.browse_graph_ioc_file()
             return
-        path = str(Path(path))
+        self._graph_ioc_shown = self.graph_ioc_combo.currentData()
+        self.load_graph_data(refill=False)
+
+    @staticmethod
+    def _select_data(combo: QComboBox, data: Any) -> None:
+        """Select the entry holding *data* without firing the change handler."""
+        combo.blockSignals(True)
+        combo.setCurrentIndex(max(0, combo.findData(data)))
+        combo.blockSignals(False)
+
+    def _ask_csv(self, title: str, sub: str, pattern: str) -> str:
+        """Open-file dialog starting in the data folder; ``""`` when cancelled."""
+        start = data_dir() / sub
+        path, _ = QFileDialog.getOpenFileName(self, title, str(start if start.is_dir() else data_dir()),
+                                              f"{pattern};;CSV files (*.csv)")
+        return str(Path(path)) if path else ""
+
+    def browse_graph_mail_file(self) -> None:
+        """"Browse..." in the mail list: pick a mail CSV from anywhere (cancel keeps the old choice)."""
+        path = self._ask_csv("Choose a mail CSV file", "mail", "Mail files (mails_*.csv)")
+        if not path:
+            self._select_data(self.graph_mail_combo, self._graph_mail_shown)
+            return
         if path not in self._graph_extra_files:
             self._graph_extra_files.append(path)
         self._fill_graph_file_combos()
-        self.graph_mail_combo.blockSignals(True)
-        self.graph_mail_combo.setCurrentIndex(max(0, self.graph_mail_combo.findData(path)))
-        self.graph_mail_combo.blockSignals(False)
-        self.on_graph_mail_file_changed()          # redraw even if it was already the selected entry
+        self._select_data(self.graph_mail_combo, path)
+        self._graph_mail_shown = path
+        self._fill_graph_ioc_combo(keep=False)
+        self.load_graph_data(refill=False)
 
-    def open_data_folder(self) -> None:
-        """Open the central folder (mail/ and ioc/) in the file manager."""
-        folder = data_dir()
-        folder.mkdir(parents=True, exist_ok=True)
-        QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder)))
+    def browse_graph_ioc_file(self) -> None:
+        """"Browse..." in the IOC list: pick an IOC CSV from anywhere (cancel keeps the old choice)."""
+        path = self._ask_csv("Choose an IOC CSV file", "ioc", "IOC files (iocs_*.csv)")
+        if not path:
+            self._select_data(self.graph_ioc_combo, self._graph_ioc_shown)
+            return
+        if path not in self._graph_extra_iocs:
+            self._graph_extra_iocs.append(path)
+        self._fill_graph_ioc_combo(keep=False)
+        self._select_data(self.graph_ioc_combo, path)
+        self._graph_ioc_shown = path
+        self.load_graph_data(refill=False)
 
     def _graph_source(self) -> ScanSession | None:
         """The data to draw: the chosen files read back, or the scan on screen."""
         self._graph_read_error = ""
         mail = self.graph_mail_combo.currentData()
         ioc = self.graph_ioc_combo.currentData() or ""
+        mail = None if mail == BROWSE else mail
+        ioc = "" if ioc == BROWSE else ioc
         if mail == CURRENT_SCAN:
             return self.session
         if not mail:

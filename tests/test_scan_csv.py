@@ -11,8 +11,9 @@ from datetime import datetime
 from pathlib import Path
 
 import pytest
+from PyQt6.QtWidgets import QFileDialog
 
-from app.dashboard import CURRENT_SCAN, PAGE_GRAPH, DashboardWindow
+from app.dashboard import BROWSE, CURRENT_SCAN, PAGE_GRAPH, DashboardWindow
 from app.workers import ScanWorker
 from core.correlation.flows import SENDER_PREFIX
 from core.scan import scan_folder
@@ -242,8 +243,62 @@ class TestGraphFiles:
         bad.write_text("name,age\nbob,3\n", encoding="utf-8")
         window = self._window(qtbot)
         window.select_nav_button(PAGE_GRAPH)
-        from PyQt6.QtWidgets import QFileDialog
         monkeypatch.setattr(QFileDialog, "getOpenFileName", staticmethod(lambda *a, **k: (str(bad), "")))
         window.browse_graph_mail_file()
         assert window.graph_mail_combo.currentData() == str(bad)
         assert window.graph_stats_label.text().startswith("Could not read mails_bad.csv")
+
+
+class TestBrowseInsideTheLists:
+    """Each list ends with its own "Browse..." entry; there are no separate buttons."""
+
+    def _graph(self, tmp_path: Path, qtbot) -> DashboardWindow:
+        _saved_scan(tmp_path, "monday", "185.220.101.5", "x@evil.org", datetime(2026, 11, 23, 9, 0, 0))
+        _saved_scan(tmp_path, "tuesday", "45.33.32.9", "y@spam.net", datetime(2026, 11, 24, 9, 0, 0))
+        window = DashboardWindow()
+        qtbot.addWidget(window)
+        window.select_nav_button(PAGE_GRAPH)
+        return window
+
+    def test_lists_hold_every_file_and_end_with_browse(self, tmp_path: Path, qtbot) -> None:
+        window = self._graph(tmp_path, qtbot)
+        mail, ioc = window.graph_mail_combo, window.graph_ioc_combo
+        assert [mail.itemData(i) for i in range(mail.count())][-1] == BROWSE
+        assert mail.count() == 3 and "Browse for a mail file" in mail.itemText(mail.count() - 1)
+        assert [ioc.itemData(i) for i in range(ioc.count())][-1] == BROWSE
+        assert ioc.count() == 4 and "Browse for an IOC file" in ioc.itemText(ioc.count() - 1)  # none + 2 + browse
+        assert not hasattr(window, "graph_browse_btn") and not hasattr(window, "graph_folder_btn")
+
+    def test_cancelled_browse_keeps_the_old_choice(self, tmp_path: Path, qtbot, monkeypatch) -> None:
+        window = self._graph(tmp_path, qtbot)
+        before_mail, before_ioc = window.graph_mail_combo.currentData(), window.graph_ioc_combo.currentData()
+        monkeypatch.setattr(QFileDialog, "getOpenFileName", staticmethod(lambda *a, **k: ("", "")))
+        window.graph_mail_combo.setCurrentIndex(window.graph_mail_combo.findData(BROWSE))
+        window.graph_ioc_combo.setCurrentIndex(window.graph_ioc_combo.findData(BROWSE))
+        assert window.graph_mail_combo.currentData() == before_mail
+        assert window.graph_ioc_combo.currentData() == before_ioc
+        assert window.graph_stats_label.text().startswith("45.33.32.9: 2 mails")
+
+    def test_browse_mail_and_ioc_files_from_anywhere(self, tmp_path: Path, qtbot, monkeypatch) -> None:
+        window = self._graph(tmp_path, qtbot)
+        elsewhere = tmp_path / "copies"
+        elsewhere.mkdir()
+        monday_mail, = (p for p in list_saved()[0] if "11-23" in p.name)
+        monday_ioc, = (p for p in list_saved()[1] if "11-23" in p.name)
+        mail_copy = Path(shutil.copy(monday_mail, elsewhere / "mails_copy.csv"))
+        ioc_copy = Path(shutil.copy(monday_ioc, elsewhere / "iocs_copy.csv"))
+
+        picked = iter([str(mail_copy), str(ioc_copy)])
+        monkeypatch.setattr(QFileDialog, "getOpenFileName", staticmethod(lambda *a, **k: (next(picked), "")))
+        window.graph_mail_combo.setCurrentIndex(window.graph_mail_combo.findData(BROWSE))
+        assert window.graph_mail_combo.currentData() == str(mail_copy)
+        assert window.graph_stats_label.text().startswith("185.220.101.5: 2 mails")
+        assert "mails_copy.csv" in window.graph_stats_label.text()
+        assert window.graph_ioc_combo.currentData() == ""                     # no file with its stamp
+
+        window.graph_ioc_combo.setCurrentIndex(window.graph_ioc_combo.findData(BROWSE))
+        assert window.graph_ioc_combo.currentData() == str(ioc_copy)
+        assert window._graph_session is not None and window._graph_session.iocs   # indicators loaded
+        window.load_graph_data()                                              # a refresh keeps both choices
+        assert window.graph_mail_combo.currentData() == str(mail_copy)
+        assert window.graph_ioc_combo.currentData() == str(ioc_copy)

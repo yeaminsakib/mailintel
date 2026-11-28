@@ -189,7 +189,7 @@ python main.py
 
 ### Dashboard Capabilities:
 - **Dash View**: KPI cards for the current scan, the IOC table with IOC risk and mail risk (HIGH / LOW), and the full mail an indicator came from. **Clean All** clears the screen (the saved CSV files stay).
-- **Graph View**: pick a saved **Mail file** and **IOC file** (newest scan first; the IOC file with the same time stamp is chosen for you, **Browse...** opens a file from anywhere, **Data folder** opens `scan_data/`). Then Sending IP / domain → recipients with mail counts, or the multi-entity network graph linking emails, senders, domains, IPs, URLs, and attachments.
+- **Graph View**: pick a saved **Mail file** and **IOC file** (each list shows every saved file, newest first, and ends with **Browse...** to open a file from anywhere; the IOC file with the same time stamp as the mail file is chosen for you). Then Sending IP / domain → recipients with mail counts, or the multi-entity network graph linking emails, senders, domains, IPs, URLs, and attachments.
 - **Intel View**: Live feed status, lookups made in this scan, and active MITRE ATT&CK technique tags.
 - **Config View**: Secure API key management (`keyring`), whitelist configuration, and score factor tuning.
 
