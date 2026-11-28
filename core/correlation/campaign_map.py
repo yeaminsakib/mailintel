@@ -176,7 +176,7 @@ def build_campaign_views(
     emails: list[dict[str, Any]],
     email_iocs_map: dict[int, list[dict[str, Any]]],
 ) -> list[CampaignView]:
-    """Pair every campaign with its mails and shared evidence (biggest campaign first)."""
+    """Pair every campaign with its mails and shared evidence (riskiest level first, then biggest)."""
     by_id = {int(m["id"]): m for m in emails}
     evidence = {mid: mail_evidence(m, email_iocs_map.get(mid, [])) for mid, m in by_id.items()}
     views: list[CampaignView] = []
@@ -196,7 +196,9 @@ def build_campaign_views(
         shared = [SharedEvidence(labels[k][0], labels[k][1], holders[k]) for k, n in counts.items() if n >= 2]
         shared.sort(key=lambda s: (-len(s.mail_ids), _KIND_ORDER.get(s.kind, 99), s.value.lower()))
         views.append(CampaignView(camp, mails, shared))
-    views.sort(key=lambda v: (-v.size, -v.campaign.risk_score, v.campaign.campaign_id))
+    level = {name: i for i, name in enumerate(SEVERITY_COLORS)}             # CRITICAL first
+    views.sort(key=lambda v: (level.get(v.campaign.severity, len(level)), -v.size,
+                              -v.campaign.risk_score, v.campaign.campaign_id))
     return views
 
 

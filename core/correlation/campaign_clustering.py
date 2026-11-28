@@ -148,6 +148,7 @@ class CampaignClusterer:
         self,
         emails: list[dict[str, Any]],
         email_iocs_map: dict[int, list[dict[str, Any]]] | None = None,
+        mail_scores: dict[int, float] | None = None,
     ) -> list[Campaign]:
         """Cluster emails into campaigns based on shared infrastructure and content.
 
@@ -157,6 +158,9 @@ class CampaignClusterer:
             Mail records of the scan (id, headers_json, first_hop_ip, filename, etc.).
         email_iocs_map : dict[int, list[dict[str, Any]]] | None
             Mapping from email_id to list of IOC records linked to that email.
+        mail_scores : dict[int, float] | None
+            Mail risk scores by email id.  A campaign is at least as risky as its
+            riskiest mail.
 
         Returns
         -------
@@ -381,7 +385,8 @@ class CampaignClusterer:
             avg_score = (total_ioc_score / len(camp_iocs)) if camp_iocs else 0.0
             # Campaign score blends max IOC risk with average and size amplifier
             size_boost = min(15.0, len(comp_eids) * 2.0)
-            camp_risk = min(100.0, max(0.0, round(max(max_ioc_score, avg_score + size_boost), 1)))
+            worst_mail = max((float((mail_scores or {}).get(eid, 0.0)) for eid in comp_eids), default=0.0)
+            camp_risk = min(100.0, max(0.0, round(max(max_ioc_score, avg_score + size_boost, worst_mail), 1)))
 
             severity = "LOW"
             if camp_risk >= 75.0:

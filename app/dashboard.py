@@ -1750,7 +1750,9 @@ class DashboardWindow(QMainWindow):
             return
         email_iocs_map = session.iocs_by_mail([int(e["id"]) for e in emails])
         # Campaigns = mails linked by the same sender, sending server, link, attachment or subject
-        self._current_campaigns = self.clusterer.cluster_emails(emails, email_iocs_map)
+        # A campaign is at least as risky as its riskiest mail (same score as the Dash page)
+        mail_scores = {mid: s.score for mid, s in score_emails(self.scorer, session, emails).items()}
+        self._current_campaigns = self.clusterer.cluster_emails(emails, email_iocs_map, mail_scores)
         self._campaign_views = build_campaign_views(self._current_campaigns, emails, email_iocs_map)
         self._campaign_evidence = {int(m["id"]): mail_evidence(m, email_iocs_map.get(int(m["id"]), []))
                                    for m in emails}

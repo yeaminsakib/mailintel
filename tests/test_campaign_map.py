@@ -103,3 +103,14 @@ def test_attacker_text_is_escaped():
 def test_shared_node_id_round_trip():
     node = shared_node_id("CMP-001", "Link|http://a.b/c")
     assert parse_shared_node_id(node) == ("CMP-001", "Link|http://a.b/c")
+
+
+def test_campaign_is_as_risky_as_its_riskiest_mail_and_listed_first():
+    mails, iocs, _views = _scan()
+    mails += [_mail(5, "9.9.9.9", "e@z.io", "Alpha"), _mail(6, "9.9.9.9", "f@z.io", "Beta"),
+              _mail(7, "9.9.9.9", "g@z.io", "Gamma")]
+    camps = CampaignClusterer().cluster_emails(mails, iocs, {1: 62.0, 2: 10.0})
+    views = build_campaign_views(camps, mails, iocs)
+    assert views[0].campaign.severity == "HIGH" and views[0].campaign.risk_score == 62.0
+    assert views[0].size == 2 and views[1].size == 3            # risk before size
+    assert views[1].campaign.severity == "LOW"

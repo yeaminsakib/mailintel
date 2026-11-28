@@ -84,7 +84,7 @@ flowchart TD
 - **Campaign Clustering & Graph Visualization**:
   - Unsupervised clustering of related email attacks using shared IOCs, infrastructure, and TF-IDF subject cosine similarity.
   - **Mail-flow graph** (default Graph view): from a sending IP or sending domain of the scan to the recipient addresses it mailed, with the number of mails per recipient; pick the sender from the list (busiest first); click a node for the full recipient and mail list.
-  - Campaign map rendered with PyVis in PyQt6 WebEngine: each campaign on the left, only the indicators its mails share (sending IP, sender, link domain, attachment) in the middle, and its mails on the right, plus plain-language findings in the side panel. Relays of the receiving mailbox never link mails.
+  - Campaign map rendered with PyVis in PyQt6 WebEngine: each campaign on the left, only the indicators its mails share (sending IP, sender, link domain, attachment) in the middle, and its mails on the right, plus plain-language findings in the side panel. A campaign is at least as risky as its riskiest mail, and the riskiest campaigns are listed first. Relays of the receiving mailbox never link mails.
 
 ---
 
