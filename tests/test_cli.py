@@ -43,14 +43,30 @@ def test_cli_scan_help_has_no_storage_or_export_options():
         assert gone not in result.stdout
 
 
-def test_cli_scan_sample_eml(tmp_path: Path):
-    _sample(tmp_path)
-    result = runner.invoke(app, ["scan", str(tmp_path)])
+def test_cli_scan_sample_eml(tmp_path: Path, _scan_data_in_tmp: Path):
+    mail = tmp_path / "mail"
+    mail.mkdir()
+    _sample(mail)
+    result = runner.invoke(app, ["scan", str(mail)])
     assert result.exit_code == 0
     assert "Scan Complete" in result.stdout and "1 emails read" in result.stdout
     assert "Top Correlated Threat Indicators" in result.stdout
     assert "evil-phishing[.]org" in result.stdout                       # defanged
-    assert sorted(p.name for p in tmp_path.iterdir()) == ["sample.eml"]  # nothing written
+    assert "Saved:" in result.stdout
+    assert len(list((_scan_data_in_tmp / "mail").glob("mails_*.csv"))) == 1
+    assert len(list((_scan_data_in_tmp / "ioc").glob("iocs_*.csv"))) == 1
+    assert not list(tmp_path.rglob("*.db"))
+
+
+def test_cli_no_save_and_data_dir(tmp_path: Path, _scan_data_in_tmp: Path):
+    mail = tmp_path / "mail"
+    mail.mkdir()
+    _sample(mail)
+    assert runner.invoke(app, ["scan", str(mail), "--no-save"]).exit_code == 0
+    assert not _scan_data_in_tmp.exists()
+    other = tmp_path / "elsewhere"
+    assert runner.invoke(app, ["scan", str(mail), "--data-dir", str(other)]).exit_code == 0
+    assert list((other / "mail").glob("mails_*.csv")) and list((other / "ioc").glob("iocs_*.csv"))
 
 
 def test_cli_scan_empty_folder(tmp_path: Path):

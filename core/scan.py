@@ -142,6 +142,9 @@ class ScanSession:
     links: dict[int, list[tuple[int, str]]] = field(default_factory=dict)   # mail id -> [(ioc id, context)]
     attachments: dict[int, list[dict[str, Any]]] = field(default_factory=dict)
     enrichments: dict[int, list[dict[str, Any]]] = field(default_factory=dict)  # ioc id -> lookups
+    mail_csv: str = ""        # where this scan was saved (core.scan_csv), "" = not saved
+    ioc_csv: str = ""
+    save_error: str = ""      # why saving failed, "" = no problem
     _ioc_ids: dict[tuple[str, str], int] = field(default_factory=dict, repr=False)
 
     # ---------------------------------------------------------------- building
@@ -156,22 +159,30 @@ class ScanSession:
              "md5": a.hashes.md5, "sha1": a.hashes.sha1, "sha256": a.hashes.sha256}
             for a in parsed.attachments
         ]
-        links: list[tuple[int, str]] = []
-        counted: set[int] = set()
+        self.links[mail_id] = []
         for ioc_type, value, context in collect_iocs(parsed, whitelist):
-            ioc_id = self._ioc_ids.get((ioc_type, value))
-            if ioc_id is None:
-                ioc_id = len(self._ioc_ids) + 1
-                self._ioc_ids[(ioc_type, value)] = ioc_id
-                self.iocs[ioc_id] = {"id": ioc_id, "type": ioc_type, "value": value, "frequency": 0,
-                                     "first_seen": seen_at, "last_seen": seen_at}
-            if ioc_id not in counted:              # frequency = number of mails containing it
-                counted.add(ioc_id)
-                self.iocs[ioc_id]["frequency"] += 1
-                self.iocs[ioc_id]["last_seen"] = seen_at
-            links.append((ioc_id, context))
-        self.links[mail_id] = links
+            self.add_link(mail_id, ioc_type, value, context, seen_at)
         return mail
+
+    def add_link(self, mail_id: int, ioc_type: str, value: str, context: str, seen_at: str = "") -> int:
+        """Record that mail *mail_id* contains an indicator (found at *context*); return the ioc id.
+
+        ``frequency`` counts the mails that contain the indicator, not the places.
+        """
+        seen_at = seen_at or _now()
+        ioc_id = self._ioc_ids.get((ioc_type, value))
+        if ioc_id is None:
+            ioc_id = len(self._ioc_ids) + 1
+            self._ioc_ids[(ioc_type, value)] = ioc_id
+            self.iocs[ioc_id] = {"id": ioc_id, "type": ioc_type, "value": value, "frequency": 0,
+                                 "first_seen": seen_at, "last_seen": seen_at}
+        links = self.links.setdefault(int(mail_id), [])
+        if all(i != ioc_id for i, _ in links):
+            self.iocs[ioc_id]["frequency"] += 1
+            self.iocs[ioc_id]["last_seen"] = seen_at
+        if (ioc_id, context) not in links:
+            links.append((ioc_id, context))
+        return ioc_id
 
     def add_enrichment(self, ioc_id: int, provider: str, raw: dict[str, Any],
                        verdict: str = "unknown", score: float | None = None) -> None:

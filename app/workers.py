@@ -3,13 +3,14 @@ app/workers.py
 QThread-based background workers for MailIntel.
 
 Rule: no business logic here — this module only wires Qt signals/slots
-to functions in core/.  Nothing is written to disk: a scan is returned as an
-in-memory :class:`core.scan.ScanSession`.
+to functions in core/.  A scan is returned as an in-memory
+:class:`core.scan.ScanSession` and saved as two CSV files (core.scan_csv).
 
 Workers
 -------
 ScanWorker
-    Scans a folder of .eml files.  Supports cancellation via :meth:`cancel`.
+    Scans a folder of .eml files and saves the result as CSV.  Supports
+    cancellation via :meth:`cancel`.
 
 EnrichWorker
     Looks one indicator up at the threat-intel providers and re-scores it.
@@ -22,6 +23,7 @@ from typing import Any
 from PyQt6.QtCore import QThread, pyqtSignal
 
 from core.scan import MAX_EML_BYTES, FileProblem, ScanSession, discover_eml_files, scan_folder
+from core.scan_csv import save_scan
 
 
 class ScanWorker(QThread):
@@ -33,7 +35,8 @@ class ScanWorker(QThread):
         Emitted for each file.
     finished(session: ScanSession)
         Emitted when the scan completes (normally or cancelled).  The report
-        is ``session.report``.
+        is ``session.report``; ``session.mail_csv`` / ``ioc_csv`` are the saved
+        files (``session.save_error`` says why saving failed).
     error(message: str)
         Emitted if an unrecoverable exception occurs.
     """
@@ -49,8 +52,12 @@ class ScanWorker(QThread):
         *,
         recursive: bool = True,
         max_file_bytes: int = MAX_EML_BYTES,
+        save: bool = True,
+        data_dir: str | None = None,
     ) -> None:
         super().__init__(parent)
+        self._save = save
+        self._data_dir = data_dir
         self._folder_path = folder_path
         self._recursive = recursive
         self._max_file_bytes = max_file_bytes
@@ -87,6 +94,11 @@ class ScanWorker(QThread):
             should_cancel=lambda: self._cancelled,
         )
         session.report.problems = problems + session.report.problems
+        if self._save and session.mail_count:
+            try:
+                save_scan(session, Path(self._data_dir) if self._data_dir else None)
+            except OSError as exc:  # the scan is still shown; the window reports the problem
+                session.save_error = str(exc)
         self.finished.emit(session)
 
 

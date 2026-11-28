@@ -5,8 +5,8 @@ Initializes PyQt6 QApplication, applies a global Threat Intelligence dark theme 
 and launches the main dashboard window.
 
 All scanning runs on a background QThread (ScanWorker) so the UI never blocks.
-Nothing is stored on disk: the finished scan is handed to the window as an
-in-memory session and is gone when the app closes.
+There is no database: the finished scan is handed to the window as an in-memory
+session and saved as two CSV files (mail + IOC) in scan_data/.
 """
 
 import sys

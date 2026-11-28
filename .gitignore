@@ -37,6 +37,9 @@ mailintel.db
 *.sqlite
 *.sqlite3
 
+# Saved scans (CSV files written after every scan)
+scan_data/
+
 # Logs and Output
 *.log
 

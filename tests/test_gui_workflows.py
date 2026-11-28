@@ -118,7 +118,7 @@ def test_gui_pages_no_hardcoded_mock_text(qapp, qtbot):
 
     # Graph page: empty state before any scan
     window.select_nav_button(PAGE_GRAPH)
-    assert "Nothing scanned yet" in window.graph_stats_label.text()
+    assert "Nothing to draw yet" in window.graph_stats_label.text()
 
     # Intel page
     window.select_nav_button(PAGE_INTEL)

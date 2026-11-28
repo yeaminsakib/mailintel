@@ -258,7 +258,7 @@ class TestGraphPage:
         senders = [window.graph_focus_combo.itemData(i) for i in range(window.graph_focus_combo.count())]
         assert senders == ["45.33.32.9"]
         window.clean_dashboard()
-        assert "Nothing scanned yet" in window.graph_stats_label.text()
+        assert "Nothing to draw yet" in window.graph_stats_label.text()
 
     def test_old_network_view_still_available(self, flow_session: ScanSession, qtbot) -> None:
         window = self._open(flow_session, qtbot)
@@ -268,7 +268,7 @@ class TestGraphPage:
 
     def test_nothing_scanned(self, qtbot) -> None:
         window = self._open(None, qtbot)
-        assert "Nothing scanned yet" in window.graph_stats_label.text()
+        assert "Nothing to draw yet" in window.graph_stats_label.text()
 
 
 # ---------------------------------------------------------------------------

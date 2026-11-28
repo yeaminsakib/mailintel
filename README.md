@@ -7,7 +7,15 @@
 
 **MailIntel** is an enterprise-grade Digital Forensics and Incident Response (DFIR) platform engineered for rapid triage, automated IOC extraction, multi-feed enrichment, explainable risk scoring and attack campaign clustering.
 
-**Nothing is stored on disk.** A scan is held in memory only: scanning another folder replaces it and closing the app drops it, so the project never grows however often you scan.
+**No database.** Every scan is saved as two plain CSV files in a central folder, with the same date-time stamp:
+
+```
+scan_data/
+├── mail/mails_2026-11-28_19-45-03.csv   # one row per mail: header fields, full header data, full body
+└── ioc/iocs_2026-11-28_19-45-03.csv     # one row per indicator: type, value, where found, which mail
+```
+
+The Graph page draws from the mail + IOC file you pick. Delete old files whenever you like; nothing else depends on them. Cells that start like a spreadsheet formula (`=`, `+`, `-`, `@`) get a leading `'`, so opening a file in Excel never runs mail content as a formula.
 
 ---
 
@@ -46,13 +54,15 @@ flowchart TD
         CLUSTER --> GRAPH["NetworkX Attack Infrastructure Graph"]
     end
 
-    subgraph SESSION ["5. Scan Session (memory only)"]
-        SCORER & CLUSTER --> MEM[("ScanSession (core/scan.py) - nothing written to disk")]
+    subgraph SESSION ["5. Scan Session & CSV files"]
+        SCORER & CLUSTER --> MEM["ScanSession in memory (core/scan.py)"]
         MEM --> DEDUP["Duplicate files in a folder skipped (SHA-256)"]
+        MEM --> CSV[("scan_data/mail + scan_data/ioc CSV per scan (core/scan_csv.py)")]
     end
 
     subgraph PRESENTATION ["6. Interfaces"]
         MEM --> GUI["PyQt6 Cyberpunk Dark Dashboard (app/)"]
+        CSV --> GUI
         MEM --> CLI["Headless Typer CLI (cli/main.py)"]
     end
 ```
@@ -117,8 +127,10 @@ mailintel --help
 #    unreadable are skipped and listed with the reason
 mailintel scan ./tests/fixtures
 
+#    The scan is saved as scan_data/mail/mails_<date-time>.csv + scan_data/ioc/iocs_<date-time>.csv
+#    (--no-save: do not save; --data-dir PATH: another central folder)
+
 # 2. Scan and run live threat intelligence lookups on the indicators
-#    (results are shown for this run only; nothing is saved)
 mailintel scan ./tests/fixtures --enrich
 
 # 3. Run empirical evaluation harness (benchmark corpus, ROC/PR curves, ML baseline)
@@ -176,8 +188,8 @@ python main.py
 ```
 
 ### Dashboard Capabilities:
-- **Dash View**: KPI cards for the current scan, the IOC table with IOC risk and mail risk (HIGH / LOW), and the full mail an indicator came from. **Clean All** drops the scan.
-- **Graph View**: Sending IP / domain → recipients with mail counts, or the multi-entity network graph linking emails, senders, domains, IPs, URLs, and attachments.
+- **Dash View**: KPI cards for the current scan, the IOC table with IOC risk and mail risk (HIGH / LOW), and the full mail an indicator came from. **Clean All** clears the screen (the saved CSV files stay).
+- **Graph View**: pick a saved **Mail file** and **IOC file** (newest scan first; the IOC file with the same time stamp is chosen for you, **Browse...** opens a file from anywhere, **Data folder** opens `scan_data/`). Then Sending IP / domain → recipients with mail counts, or the multi-entity network graph linking emails, senders, domains, IPs, URLs, and attachments.
 - **Intel View**: Live feed status, lookups made in this scan, and active MITRE ATT&CK technique tags.
 - **Config View**: Secure API key management (`keyring`), whitelist configuration, and score factor tuning.
 
@@ -232,7 +244,8 @@ mailintel/
 │   ├── mapping/              # MITRE ATT&CK technique mapper
 │   ├── parser/               # EML parser, MIME decoding, headers, attachment hashing
 │   ├── scoring/              # Explainable 0-100 risk scoring (per indicator and per mail)
-│   └── scan.py               # Folder scan into an in-memory ScanSession (nothing stored)
+│   ├── scan.py               # Folder scan into an in-memory ScanSession
+│   └── scan_csv.py           # Save / load a scan as mail + IOC CSV files
 ├── evaluation/               # Evaluation and benchmarking harness (extraction, scoring, ML baseline)
 ├── data/                     # Editable configuration; datasets stay local (see data/DATASETS.md)
 │   ├── scoring_weights.yaml  # Risk-score weights, changeable without code changes

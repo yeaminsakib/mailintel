@@ -2,7 +2,8 @@
 cli/main.py
 Typer-based CLI for MailIntel.
 Headless scanning of email folders (with optional threat-intel lookups) and the
-evaluation harness.  Nothing is stored: each run prints its results and exits.
+evaluation harness.  Each scan is saved as two CSV files (mail + IOC) in the
+central data folder unless ``--no-save`` is given.
 """
 from __future__ import annotations
 
@@ -30,6 +31,7 @@ from core.correlation.campaign_clustering import CampaignClusterer
 from core.enrichment.manager import EnrichmentManager
 from core.ioc.defang import defang
 from core.scan import MAX_EML_BYTES, FileProblem, discover_eml_files, scan_folder
+from core.scan_csv import save_scan
 from core.scoring.risk_score import RiskScorer
 
 app = typer.Typer(
@@ -84,6 +86,16 @@ def scan(
         True,
         "--recursive/--no-recursive",
         help="Also scan sub-folders (default) or only the given folder",
+    ),
+    save: bool = typer.Option(
+        True,
+        "--save/--no-save",
+        help="Save the scan as mail + IOC CSV files in the data folder (default) or not",
+    ),
+    data_dir: Path | None = typer.Option(
+        None,
+        "--data-dir",
+        help="Central folder for the CSV files (default: scan_data/ in the project)",
     ),
     max_size_mb: float = typer.Option(
         MAX_EML_BYTES / 1_048_576,
@@ -142,6 +154,9 @@ def scan(
     )
     if report.problems:
         _print_problems(report.problems, skipped=report.skipped, failed=report.failed)
+    if save and session.mail_count:
+        saved = save_scan(session, data_dir)
+        console.print(f"[green]Saved:[/green] {saved.mail_csv}\n[green]Saved:[/green] {saved.ioc_csv}")
 
     # 3. Enrichment (optional; results are kept for this run only)
     if enrich and iocs_list:

@@ -206,7 +206,7 @@ def test_graph_page_network_view_and_drawer(window):
 def test_graph_page_without_a_scan(qapp):
     window = DashboardWindow()
     window.select_nav_button(PAGE_GRAPH)
-    assert "Nothing scanned yet" in window.graph_stats_label.text()
+    assert "Nothing to draw yet" in window.graph_stats_label.text()
 
 
 def test_scan_issues_button_and_report(qapp):

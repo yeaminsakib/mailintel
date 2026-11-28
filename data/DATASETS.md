@@ -22,8 +22,8 @@ for n in ("1", "2"):          # 1 = ham, 2 = spam
 shutil.rmtree("data/_extract")
 ```
 
-Then, for example: `mailintel scan data/2` (nothing is stored; the results are only
-printed). Delete `data/1` and `data/2` again when finished.
+Then, for example: `mailintel scan data/2 --no-save` (results are only printed; leave out
+`--no-save` to keep the scan as mail + IOC CSV files in `scan_data/`). Delete `data/1` and `data/2` again when finished.
 
 ## About the "Email Dataset"
 
