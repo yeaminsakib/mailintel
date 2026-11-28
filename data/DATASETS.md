@@ -10,6 +10,7 @@ tests of volume and for the evaluation.
 |---|---|---|
 | `email-dataset-main.zip` | The "Email Dataset" download (31.5 MB, 19,528 mails: 10,776 ham + 8,752 spam). The mails are **not extracted** on purpose: 19,528 loose files slow down editors, search, antivirus and `git status`. | Source for the recipe below. |
 | `email-dataset-README.md`, `email-dataset-LICENSE.txt` | The dataset's own README and licence (MIT-style, Jonathan Milligan, 2023). Keep them when citing the data. | Citation. |
+| `spam_box_small/` | 30 real spam mails (`spam_01.eml` … `spam_30.eml`, about 400 KB) taken from `Prev_Data/20050311_spam_2.tar.bz2`. Each has a `From:`, at least two `Received:` hops and a link, and no two share a subject, so the folder looks like a small spam box. For quick test scans: `mailintel scan data/spam_box_small`. | Manual testing. |
 | `Prev_Data/*.tar.bz2` | SpamAssassin public-corpus archives (about 12 MB in total). Unlike the Email Dataset these are complete RFC 822 messages **with full headers** (`Received`, authentication results), so they are the right source for evaluating header-based checks. | `evaluation/dataset.py` reads ham samples from `20021010_easy_ham.tar.bz2`. |
 
 ## Using the Email Dataset (re-create the two folders in a few seconds)
