@@ -25,8 +25,8 @@ from .models import EnrichmentResult
 
 def from_ipwhois(data: dict[str, Any]) -> dict[str, Any]:
     """ipwho.is answer -> IPinfo field names."""
-    conn = data.get("connection") if isinstance(data.get("connection"), dict) else {}
-    tz = data.get("timezone") if isinstance(data.get("timezone"), dict) else {}
+    conn: dict[str, Any] = data["connection"] if isinstance(data.get("connection"), dict) else {}
+    tz: dict[str, Any] = data["timezone"] if isinstance(data.get("timezone"), dict) else {}
     lat, lon = data.get("latitude"), data.get("longitude")
     org = " ".join(x for x in (f"AS{conn['asn']}" if conn.get("asn") else "", conn.get("org") or conn.get("isp") or "")
                    if x)
