@@ -91,8 +91,8 @@ def test_dashboard_starts_empty(qapp):
 
 def test_navigation_has_only_the_remaining_pages(qapp):
     window = DashboardWindow()
-    assert [b.text().split("\n")[1] for b in window.nav_buttons] == ["Dash", "Graph", "Intel", "Config"]
-    assert window.stacked_widget.count() == 4
+    assert [b.text().split("\n")[1] for b in window.nav_buttons] == ["Dash", "Headers", "Graph", "Intel", "Config"]
+    assert window.stacked_widget.count() == 5
     for name in ("cases_table", "mails_page", "scans_table", "add_to_case_btn", "get_db"):
         assert not hasattr(window, name), name
 

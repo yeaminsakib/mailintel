@@ -116,6 +116,7 @@ def mail_row(parsed: ParsedEmail, mail_id: int, seen_at: str) -> dict[str, Any]:
         "headers_json": json.dumps(asdict(parsed.headers)),
         "auth_json": json.dumps(asdict(parsed.auth_results)),
         "received_json": json.dumps([asdict(h) for h in parsed.received_chain]),
+        "raw_headers_json": json.dumps(parsed.raw_headers),
         "first_hop_ip": first_hop.from_ip if first_hop and first_hop.from_ip else "",
         "url_count": len(parsed.urls),
         "attach_count": len(parsed.attachments),

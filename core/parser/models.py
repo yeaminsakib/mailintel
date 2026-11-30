@@ -82,6 +82,7 @@ class ParsedEmail:
     received_chain: list[ReceivedHop] = field(default_factory=list)
     first_external_hop: ReceivedHop | None = None
     auth_results: AuthResults = field(default_factory=AuthResults)
+    raw_headers: list[tuple[str, str]] = field(default_factory=list)   # every header line, in order
     body_plain: str = ""
     body_html: str = ""
     urls: list[str] = field(default_factory=list)

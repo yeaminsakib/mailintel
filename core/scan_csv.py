@@ -49,7 +49,7 @@ MAIL_COLUMNS: list[str] = [
     "first_hop_ip", "spf", "dkim", "dmarc",
     "reply_to_mismatch", "return_path_mismatch", "url_count", "attachment_count",
     "attachments_json", "flags_json", "received_json", "auth_json", "headers_json",
-    "body",
+    "raw_headers_json", "body",
 ]
 
 #: Columns of an IOC file: one row per (mail, indicator, place found).
@@ -143,6 +143,7 @@ def save_scan(session: ScanSession, root: Path | None = None, when: datetime | N
                 "received_json": mail.get("received_json") or "[]",
                 "auth_json": mail.get("auth_json") or "{}",
                 "headers_json": mail.get("headers_json") or "{}",
+                "raw_headers_json": mail.get("raw_headers_json") or "[]",
                 "body": mail.get("body_text", ""),
             }
             writer.writerow([_cell(row[c]) for c in MAIL_COLUMNS])
@@ -222,6 +223,7 @@ def load_scan(mail_csv: Path | str, ioc_csv: Path | str | None = None) -> ScanSe
             "id": mail_id, "file_sha256": row.get("sha256", ""), "filename": row.get("file_name", ""),
             "filepath": row.get("file_path", ""), "headers_json": row.get("headers_json") or "{}",
             "auth_json": row.get("auth_json") or "{}", "received_json": row.get("received_json") or "[]",
+            "raw_headers_json": row.get("raw_headers_json") or "[]",       # older files: no column
             "first_hop_ip": row.get("first_hop_ip", ""), "url_count": _int(row.get("url_count", "")),
             "attach_count": _int(row.get("attachment_count", "")),
             "first_seen": row.get("scanned_at", ""), "last_seen": row.get("scanned_at", ""),

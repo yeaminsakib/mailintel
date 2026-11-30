@@ -92,6 +92,7 @@ def parse_eml_bytes(raw_bytes: bytes) -> ParsedEmail:
     received_chain = _stage(parse_received_chain, msg, default=[])
     first_external_hop = find_first_external_hop(received_chain)
     auth_results = _stage(parse_auth_results, msg, default=AuthResults())
+    raw_headers = _stage(header_lines, msg, default=[])
     body_plain = _stage(_extract_body, msg, "plain", default="")
     body_html = _stage(_extract_body, msg, "html", default="")
     urls = _stage(extract_all_urls, body_plain, body_html, default=[])
@@ -102,11 +103,24 @@ def parse_eml_bytes(raw_bytes: bytes) -> ParsedEmail:
         received_chain=received_chain,
         first_external_hop=first_external_hop,
         auth_results=auth_results,
+        raw_headers=raw_headers,
         body_plain=body_plain,
         body_html=body_html,
         urls=urls,
         attachments=attachments,
     )
+
+
+def header_lines(msg: EmailMessage) -> list[tuple[str, str]]:
+    """Every header as ``(name, value)`` in message order; a value that cannot be decoded is kept raw."""
+    lines: list[tuple[str, str]] = []
+    for name, value in msg.raw_items():
+        try:
+            text = str(msg.policy.header_fetch_parse(name, value))
+        except Exception:
+            text = str(value)
+        lines.append((str(name), " ".join(text.split())))
+    return lines
 
 
 def _stage(func, *args, default):

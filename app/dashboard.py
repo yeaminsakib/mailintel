@@ -60,6 +60,7 @@ from PyQt6.QtWidgets import (
 )
 
 from app.graph_view import GraphPage
+from app.header_page import HeaderAnalysisPage
 from app.workers import EnrichWorker, IpLookupWorker
 from core.correlation import (
     Campaign,
@@ -179,7 +180,7 @@ IP_FILTERS: list[tuple[str, str]] = [
 ]
 
 #: Page indexes of the navigation (order of the pages in the stacked widget).
-PAGE_DASH, PAGE_GRAPH, PAGE_INTEL, PAGE_CONFIG = 0, 1, 2, 3
+PAGE_DASH, PAGE_GRAPH, PAGE_INTEL, PAGE_CONFIG, PAGE_HEADERS = 0, 1, 2, 3, 4
 
 #: Graph page views: (label, key).  "network" is the campaign map.
 GRAPH_VIEW_CHOICES: list[tuple[str, str]] = [
@@ -322,6 +323,7 @@ class DashboardWindow(QMainWindow):
         # Navigation tool-buttons: Dash, Graph, Intel, Config
         nav_definitions = [
             ("⚡", "Dash", PAGE_DASH),
+            ("📨", "Headers", PAGE_HEADERS),
             ("🌐", "Graph", PAGE_GRAPH),
             ("🛡️", "Intel", PAGE_INTEL),
             ("⚙️", "Config", PAGE_CONFIG),
@@ -397,6 +399,8 @@ class DashboardWindow(QMainWindow):
             self.load_intel_data()
         elif selected_index == PAGE_CONFIG:
             self.load_config_data()
+        elif selected_index == PAGE_HEADERS:
+            self.header_page.refresh()
 
     # =========================================================================
     # CENTER STACKED WIDGET & PAGES
@@ -416,6 +420,9 @@ class DashboardWindow(QMainWindow):
 
         self.config_page = self.create_config_page()
         self.stacked_widget.addWidget(self.config_page)
+
+        self.header_page = HeaderAnalysisPage(self)          # PAGE_HEADERS
+        self.stacked_widget.addWidget(self.header_page)
 
         self.main_layout.addWidget(self.stacked_widget)
 
@@ -3119,6 +3126,8 @@ class DashboardWindow(QMainWindow):
         self.load_intel_data()
         if hasattr(self, "stacked_widget") and self.stacked_widget.currentIndex() == PAGE_GRAPH:
             self.load_graph_data()
+        if hasattr(self, "stacked_widget") and self.stacked_widget.currentIndex() == PAGE_HEADERS:
+            self.header_page.refresh()
 
     def format_scan_problems(self) -> str:
         """Plain-text report of the files the last scan could not read."""
