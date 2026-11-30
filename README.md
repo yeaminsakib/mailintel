@@ -19,56 +19,6 @@ The Graph page draws from the mail + IOC file you pick. Delete old files wheneve
 
 ---
 
-## 🏛️ System Architecture
-
-```mermaid
-flowchart TD
-    subgraph INGESTION ["1. Ingestion & Forensic Parsing"]
-        EML[".eml RFC 5322 Corpus"] --> PARSER["MIME & Header Parser (core/parser)"]
-        PARSER --> MIME["Body & MIME Decode"]
-        PARSER --> ATTACH["Attachment Hasher (MD5, SHA-1, SHA-256)"]
-        PARSER --> AUTH["Auth Results (SPF, DKIM, DMARC)"]
-        PARSER --> HOPS["Received Hop Analyzer (Origin IP)"]
-    end
-
-    subgraph IOC_EXTRACTION ["2. IOC Extraction & Whitelist Policy"]
-        MIME & ATTACH & HOPS --> EXTRACT["Regex & AST Extractors (core/ioc)"]
-        EXTRACT --> DEFANG["Automated Defanging & Normalization"]
-        DEFANG --> WL{"Contextual Whitelist (data/whitelist.yaml)"}
-    end
-
-    subgraph ENRICHMENT ["3. Multi-Feed Threat Enrichment"]
-        WL -->|Valid IOCs| MGR["Enrichment Manager"]
-        MGR --> VT["VirusTotal v3 API"]
-        MGR --> ABIP["AbuseIPDB API"]
-        MGR --> ABCH["abuse.ch (URLhaus, MalwareBazaar)"]
-        MGR --> OTX["AlienVault OTX"]
-        MGR --> RDAP["RDAP / WHOIS (Domain Age)"]
-    end
-
-    subgraph SCORING_CORRELATION ["4. Explainable Scoring & Clustering"]
-        MGR --> SCORER["Explainable Risk Scorer (0-100) (core/scoring)"]
-        AUTH --> SCORER
-        SCORER --> MITRE["MITRE ATT&CK Mapper (data/mitre_map.yaml)"]
-        SCORER --> CLUSTER["Campaign Clusterer (TF-IDF & IOC Jaccard)"]
-        CLUSTER --> GRAPH["NetworkX Attack Infrastructure Graph"]
-    end
-
-    subgraph SESSION ["5. Scan Session & CSV files"]
-        SCORER & CLUSTER --> MEM["ScanSession in memory (core/scan.py)"]
-        MEM --> DEDUP["Duplicate files in a folder skipped (SHA-256)"]
-        MEM --> CSV[("scan_data/mail + scan_data/ioc CSV per scan (core/scan_csv.py)")]
-    end
-
-    subgraph PRESENTATION ["6. Interfaces"]
-        MEM --> GUI["PyQt6 Cyberpunk Dark Dashboard (app/)"]
-        CSV --> GUI
-        MEM --> CLI["Headless Typer CLI (cli/main.py)"]
-    end
-```
-
----
-
 ## ✨ Key Features
 
 - **Forensic MIME & Header Analysis**:
@@ -223,43 +173,6 @@ ruff check .
 
 # Run the Mypy static type checker
 mypy core cli
-```
-
----
-
-## 📁 Repository Structure
-
-```
-mailintel/
-├── app/                      # PyQt6 desktop UI
-│   ├── dashboard.py          # Main window: Dash, Graph, Intel and Config pages
-│   ├── graph_view.py         # Locked-down web page that shows the attack graph
-│   ├── workers.py            # Background QThread scan / enrichment workers
-│   └── theme.py              # Dark theme (QSS)
-├── cli/                      # Typer CLI: `mailintel scan | evaluate`
-├── core/
-│   ├── correlation/          # Campaign clustering & NetworkX graph engine
-│   ├── enrichment/           # VirusTotal, AbuseIPDB, abuse.ch, OTX, RDAP + rate limiting
-│   ├── ioc/                  # Extractors, normalisation, defanging, whitelist, per-mail flags
-│   ├── mapping/              # MITRE ATT&CK technique mapper
-│   ├── parser/               # EML parser, MIME decoding, headers, attachment hashing
-│   ├── scoring/              # Explainable 0-100 risk scoring (per indicator and per mail)
-│   ├── scan.py               # Folder scan into an in-memory ScanSession
-│   └── scan_csv.py           # Save / load a scan as mail + IOC CSV files
-├── evaluation/               # Evaluation and benchmarking harness (extraction, scoring, ML baseline)
-├── data/                     # Editable configuration; datasets stay local (see data/DATASETS.md)
-│   ├── scoring_weights.yaml  # Risk-score weights, changeable without code changes
-│   ├── mitre_map.yaml        # MITRE ATT&CK technique mappings
-│   ├── whitelist.yaml        # Domain and infrastructure whitelist rules
-│   ├── brands.txt            # Brand names for homoglyph / typosquat detection
-│   └── DATASETS.md           # What the local dataset folders are
-├── docs/                     # Scoring model
-├── tests/                    # Unit and integration tests; sample mails in tests/fixtures
-├── main.py                   # GUI entry point (`python main.py`)
-├── cli.py                    # `python cli.py ...` shim for the CLI
-├── Dockerfile                # Headless CLI container
-├── pyproject.toml            # Packaging and dependency specification
-└── .github/workflows/ci.yml  # GitHub Actions CI (pytest + ruff + mypy)
 ```
 
 ---

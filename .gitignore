@@ -62,3 +62,10 @@ data/*
 .idea/
 .DS_Store
 Thumbs.db
+
+# Office temporary lock files
+~$*
+
+# Project paper and documentation (kept locally, not published)
+paper/
+docs/
