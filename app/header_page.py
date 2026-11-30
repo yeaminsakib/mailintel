@@ -51,8 +51,8 @@ BROWSE = "__browse__"
 
 LEVEL_COLORS = {"bad": "#f43f5e", "warn": "#f59e0b", "info": "#38bdf8", "ok": "#10b981"}
 LEVEL_ICONS = {"bad": "✕", "warn": "⚠", "info": "ℹ", "ok": "✓"}
-HINT = ("Pick a mail file above, then right-click a mail and choose <b>Analyse header</b> "
-        "(or double-click it). The report shows the delivery path hop by hop with the delay between "
+HINT = ("Pick a mail file above, then click a mail in the list on the left. "
+        "The report shows the delivery path hop by hop with the delay between "
         "servers, the SPF / DKIM / DMARC results, warnings in plain words and every header of the mail.")
 
 
@@ -146,6 +146,15 @@ def report_html(report: HeaderReport, title: str = "") -> str:
     return "".join(parts)
 
 
+def _short_date(text: str) -> str:
+    """'Fri, 29 Jun 2001 01:24:40 -0400' -> '29 Jun 2001' (the full date is in the tooltip)."""
+    parts = text.replace(",", " ").split()
+    for i, part in enumerate(parts):
+        if part.isdigit() and i + 2 < len(parts) and parts[i + 2].isdigit():
+            return " ".join(parts[i:i + 3])
+    return text
+
+
 class HeaderAnalysisPage(QWidget):
     """Mail list of a chosen mail CSV + header analysis of the selected mail."""
 
@@ -201,7 +210,17 @@ class HeaderAnalysisPage(QWidget):
         bl.addWidget(self.count_label)
         layout.addWidget(bar)
 
-        split = QSplitter(Qt.Orientation.Vertical)
+        # mails on the left, the header report of the clicked mail on the right
+        split = QSplitter(Qt.Orientation.Horizontal)
+        split.setChildrenCollapsible(False)
+        list_box = QFrame()
+        list_box.setObjectName("tableContainer")
+        ll = QVBoxLayout(list_box)
+        ll.setContentsMargins(10, 8, 10, 10)
+        ll.setSpacing(6)
+        self.list_title = QLabel("MAILS")
+        self.list_title.setStyleSheet("color: #94a3b8; font-size: 11px; font-weight: 800;")
+        ll.addWidget(self.list_title)
         self.table = QTableWidget()
         self.table.setObjectName("iocTable")
         self.table.setColumnCount(len(self.COLUMNS))
@@ -215,13 +234,21 @@ class HeaderAnalysisPage(QWidget):
         self.table.verticalHeader().setVisible(False)
         self.table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.table.customContextMenuRequested.connect(self.show_menu)
-        self.table.cellDoubleClicked.connect(lambda _r, _c: self.analyse_selected())
+        self.table.itemSelectionChanged.connect(self.analyse_selected)      # click or arrow keys
+        self.table.verticalHeader().setDefaultSectionSize(34)
         hdr = self.table.horizontalHeader()
         hdr.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
-        hdr.setStretchLastSection(True)
-        for col, width in enumerate((48, 150, 230, 330, 64, 70, 70, 78, 160)):
+        hdr.setStretchLastSection(False)
+        hdr.moveSection(3, 1)                                  # Subject first: # | Subject | From | Date ...
+        self.table.setStyleSheet("QTableWidget::item { padding: 2px 6px; }"
+                                 "QHeaderView::section { padding: 6px 6px; font-size: 11px; }")
+        for col, width in enumerate((38, 92, 150, 220, 44, 56, 56, 66, 120)):
             self.table.setColumnWidth(col, width)
-        split.addWidget(self.table)
+        hdr.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
+        for col in (4, 8):                                     # hops and file: in the report and tooltip
+            self.table.setColumnHidden(col, True)
+        ll.addWidget(self.table, 1)
+        split.addWidget(list_box)
 
         report_box = QFrame()
         report_box.setObjectName("tableContainer")
@@ -245,7 +272,9 @@ class HeaderAnalysisPage(QWidget):
         self.view.setHtml(theme_translate(f"<p style='color:#64748b;font-size:11pt'>{HINT}</p>"))
         rl.addWidget(self.view)
         split.addWidget(report_box)
-        split.setSizes([210, 640])
+        split.setStretchFactor(0, 4)
+        split.setStretchFactor(1, 5)
+        split.setSizes([680, 640])
         layout.addWidget(split, 1)
 
     # ------------------------------------------------------------------ source
@@ -340,9 +369,10 @@ class HeaderAnalysisPage(QWidget):
         self.table.setSortingEnabled(False)
         self.table.setRowCount(len(rows))
         for r, (m, cells) in enumerate(rows):
+            tip = f"{cells[3]}\nFrom: {cells[2]}\nDate: {cells[1]}\nFile: {cells[8]}  ({cells[4]} hops)"
             for c, text in enumerate(cells):
-                item = QTableWidgetItem(text)
-                item.setToolTip(text)
+                item = QTableWidgetItem(_short_date(text) if c == 1 else text)
+                item.setToolTip(tip)
                 if c in (0, 4):
                     item.setData(Qt.ItemDataRole.DisplayRole, int(text or 0))
                 if c in (5, 6, 7):
@@ -353,6 +383,7 @@ class HeaderAnalysisPage(QWidget):
                 self.table.setItem(r, c, item)
         self.table.setSortingEnabled(True)
         total = len(self.mails)
+        self.list_title.setText(f"MAILS ({len(rows)})  -  click one to analyse its header")
         self.count_label.setText(f"{len(rows)} of {total} mails" if needle else f"{total} mails")
 
     def _mail_at_row(self, row: int) -> dict[str, Any] | None:
@@ -380,11 +411,14 @@ class HeaderAnalysisPage(QWidget):
     def analyse_selected(self) -> None:
         rows = self.table.selectionModel().selectedRows()
         mail = self._mail_at_row(rows[0].row()) if rows else None
-        if mail is None:
+        if mail is None or (mail is self._report_mail and self.report is not None):
             return
         self.analyse(mail)
 
     def analyse(self, mail: dict[str, Any]) -> None:
+        rows = self.table.selectionModel().selectedRows()
+        if rows:
+            self.table.scrollToItem(self.table.item(rows[0].row(), 0))
         self.report = analyze_mail(mail)
         self._report_mail = mail
         h = _json(mail.get("headers_json"), {})

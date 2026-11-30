@@ -117,7 +117,10 @@ def test_headers_page_lists_mails_and_analyses_one(spam_scan, qtbot, tmp_path):
     window.select_nav_button(PAGE_HEADERS)
     assert page.file_combo.currentText() == "Current scan"
     assert page.table.item(0, 5).text() == "softfail"
-    page.table.selectRow(0)
+    assert page.report is None
+    page.table.selectRow(0)                                       # one click opens the report
+    assert page.report is not None
+    assert page.table.isColumnHidden(8) and page.table.item(0, 1).text() == "16 Aug 2016"
     page.analyse_selected()
     assert page.report is not None and len(page.report.hops) == 4
     assert "Delivery path (4 hops, total delay 1 min, 36 sec)" in page.view.toPlainText()
