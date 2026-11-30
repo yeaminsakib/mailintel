@@ -24,12 +24,13 @@ from pathlib import Path
 from typing import Any
 
 import yaml
-from PyQt6.QtCore import QPoint, Qt
-from PyQt6.QtGui import QColor, QCursor, QFont, QKeySequence, QShortcut
+from PyQt6.QtCore import QPoint, Qt, QUrl
+from PyQt6.QtGui import QColor, QCursor, QDesktopServices, QFont, QKeySequence, QShortcut
 from PyQt6.QtWebEngineWidgets import QWebEngineView
 from PyQt6.QtWidgets import (
     QAbstractItemView,
     QApplication,
+    QCheckBox,
     QComboBox,
     QDialog,
     QDialogButtonBox,
@@ -53,12 +54,13 @@ from PyQt6.QtWidgets import (
     QStackedWidget,
     QTableWidget,
     QTableWidgetItem,
+    QTabWidget,
     QVBoxLayout,
     QWidget,
 )
 
 from app.graph_view import GraphPage
-from app.workers import EnrichWorker
+from app.workers import EnrichWorker, IpLookupWorker
 from core.correlation import (
     Campaign,
     CampaignClusterer,
@@ -96,12 +98,25 @@ from core.correlation.flows import (
 )
 from core.enrichment.abusech import AbuseCHProvider
 from core.enrichment.abuseipdb import AbuseIPDBProvider
+from core.enrichment.ipinfo import IPinfoProvider
 from core.enrichment.keys import get_api_key, set_api_key
+from core.enrichment.manager import lookup_fields, result_from_row
+from core.enrichment.models import EnrichmentResult
 from core.enrichment.otx import OTXProvider
 from core.enrichment.rdap import RDAPProvider
+from core.enrichment.shodan import ShodanInternetDBProvider
 from core.enrichment.virustotal import VirusTotalProvider
 from core.ioc.defang import defang
 from core.ioc.flags import describe_flags
+from core.ipintel import (
+    LOOKUP_SITES,
+    IpRecord,
+    IpSummary,
+    ips_from_ioc_file,
+    ips_from_session,
+    realness,
+    summarize,
+)
 from core.mapping.mitre_attack import MitreMapper
 from core.scan import ScanSession
 from core.scan_csv import data_dir, list_saved, load_scan, matching_ioc_file, stamp_label
@@ -141,6 +156,27 @@ NETWORK_MAX_NODES: int = 150
 CURRENT_SCAN = "__current__"
 #: Last entry of the Graph "Mail file" / "IOC file" lists: pick a file from anywhere.
 BROWSE = "__browse__"
+
+#: IP page: providers that can be ticked (slug, label, needs a key).
+IP_PROVIDERS: list[tuple[str, str, bool]] = [
+    ("ipinfo", "Location (ipwho.is / IPinfo)", False),
+    ("shodan", "Open ports && tags (Shodan)", False),
+    ("abuseipdb", "Abuse reports (AbuseIPDB)", True),
+    ("virustotal", "Detections (VirusTotal)", True),
+    ("otx", "Threat pulses (OTX)", True),
+]
+IP_VERDICT_COLORS: dict[str, str] = {
+    "malicious": "#f43f5e", "suspicious": "#f59e0b", "clean": "#10b981", "unknown": "#94a3b8",
+}
+#: IP page filter choices: (label, key).
+IP_FILTERS: list[tuple[str, str]] = [
+    ("All IPs", "all"),
+    ("Real (public) IPs", "real"),
+    ("Not real (private / reserved)", "fake"),
+    ("Hidden sender (Tor / VPN / proxy)", "anon"),
+    ("Flagged (malicious / suspicious)", "flagged"),
+    ("Not looked up yet", "new"),
+]
 
 #: Page indexes of the navigation (order of the pages in the stacked widget).
 PAGE_DASH, PAGE_GRAPH, PAGE_INTEL, PAGE_CONFIG = 0, 1, 2, 3
@@ -2105,12 +2141,29 @@ class DashboardWindow(QMainWindow):
         layout.setContentsMargins(28, 22, 28, 22)
         layout.setSpacing(16)
 
-        h = QLabel("Threat Intelligence Feeds & Tactics")
+        h = QLabel("IP Intelligence")
         h.setObjectName("headerTitle")
-        sub = QLabel("Live reputation providers status and MITRE ATT&CK Enterprise Matrix behaviours")
+        sub = QLabel("Every IP of a scan: is it real, where is it, and what do the threat-intel services say")
         sub.setObjectName("headerSubtitle")
         layout.addWidget(h)
         layout.addWidget(sub)
+
+        self.intel_tabs = QTabWidget()
+        self.intel_tabs.setDocumentMode(True)
+        self.intel_tabs.setStyleSheet("""
+            QTabBar::tab { background: transparent; color: #94a3b8; padding: 8px 18px;
+                           font-weight: 700; border-bottom: 2px solid transparent; }
+            QTabBar::tab:selected { color: #00f0ff; border-bottom: 2px solid #00f0ff; }
+            QTabWidget::pane { border: none; }
+        """)
+        layout.addWidget(self.intel_tabs, 1)
+        self.intel_tabs.addTab(self._create_ip_tab(), "🌐  IP Analysis")
+
+        providers_tab = QWidget()
+        layout = QVBoxLayout(providers_tab)
+        layout.setContentsMargins(0, 14, 0, 0)
+        layout.setSpacing(14)
+        self.intel_tabs.addTab(providers_tab, "Services && API keys")
 
         # 1. Real Provider Cards Grid
         feeds_title = QLabel("EXTERNAL INTEL PROVIDERS STATUS")
@@ -2127,6 +2180,8 @@ class DashboardWindow(QMainWindow):
             ("otx",        "AlienVault OTX", "Requires API Key"),
             ("abusech",    "URLhaus / ThreatFox", "Requires Auth-Key"),
             ("rdap",       "RDAP / WHOIS", "Public Protocol (No Key)"),
+            ("ipinfo",     "IP location (ipwho.is / IPinfo)", "No key needed (IPinfo token optional)"),
+            ("shodan",     "Shodan InternetDB", "No key needed"),
         ]
 
         for idx, (slug, name, key_req) in enumerate(feed_specs):
@@ -2170,6 +2225,18 @@ class DashboardWindow(QMainWindow):
             self.feed_status_widgets[slug] = (status_lbl, cache_lbl)
 
         layout.addLayout(self.feed_cards_grid)
+        keys_hint = QLabel("API keys are entered on the Config page and kept in the Windows Credential Manager. "
+                           "Only IP addresses, domains, URLs and hashes are ever sent to these services.")
+        keys_hint.setWordWrap(True)
+        keys_hint.setStyleSheet("color: #64748b; font-size: 11px;")
+        layout.addWidget(keys_hint)
+        layout.addStretch()
+
+        mitre_tab = QWidget()
+        layout = QVBoxLayout(mitre_tab)
+        layout.setContentsMargins(0, 14, 0, 0)
+        layout.setSpacing(14)
+        self.intel_tabs.addTab(mitre_tab, "MITRE ATT&&CK")
 
         # 2. Real MITRE ATT&CK Techniques Seen Table
         mitre_title = QLabel("OBSERVED MITRE ATT&CK TECHNIQUES")
@@ -2205,6 +2272,482 @@ class DashboardWindow(QMainWindow):
 
         return page
 
+    # ------------------------------------------------------------------ IP analysis tab
+    def _create_ip_tab(self) -> QWidget:
+        tab = QWidget()
+        layout = QVBoxLayout(tab)
+        layout.setContentsMargins(0, 14, 0, 0)
+        layout.setSpacing(10)
+        label_style = "color: #cbd5e1; font-weight: 600; font-size: 12px;"
+
+        self._ip_records: list[IpRecord] = []
+        self._ip_lookups: dict[str, dict[str, EnrichmentResult]] = {}
+        self._ip_source_session: ScanSession | None = None
+        self._ip_seen_session: ScanSession | None = None     # scan the source list was last built for
+        self._ip_extra_files: list[str] = []
+        self._ip_source_shown: str | None = None
+        self._ip_worker: IpLookupWorker | None = None
+
+        # row 1: where the IPs come from + filter + search
+        bar = QFrame()
+        bar.setObjectName("tableContainer")
+        rows = QVBoxLayout(bar)
+        rows.setContentsMargins(16, 10, 16, 10)
+        rows.setSpacing(8)
+        top = QHBoxLayout()
+        top.setSpacing(10)
+        src_lbl = QLabel("IPs from:")
+        src_lbl.setStyleSheet(label_style)
+        top.addWidget(src_lbl)
+        self.ip_source_combo = QComboBox()
+        self.ip_source_combo.setFixedHeight(30)
+        self.ip_source_combo.setToolTip("The scan in memory, or a saved IOC file (scan_data/ioc). "
+                                        "\"Browse...\" at the end opens any IOC file.")
+        self.ip_source_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.ip_source_combo.setMinimumContentsLength(18)
+        self.ip_source_combo.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.ip_source_combo.view().setMinimumWidth(440)
+        self.ip_source_combo.currentIndexChanged.connect(self.on_ip_source_changed)
+        top.addWidget(self.ip_source_combo, 3)
+        show_lbl = QLabel("Show:")
+        show_lbl.setStyleSheet(label_style)
+        top.addWidget(show_lbl)
+        self.ip_filter_combo = QComboBox()
+        self.ip_filter_combo.setFixedHeight(30)
+        for text, key in IP_FILTERS:
+            self.ip_filter_combo.addItem(text, key)
+        self.ip_filter_combo.currentIndexChanged.connect(self._render_ip_table)
+        top.addWidget(self.ip_filter_combo, 2)
+        self.ip_search = QLineEdit()
+        self.ip_search.setFixedHeight(30)
+        self.ip_search.setPlaceholderText("Search IP, country, network...")
+        self.ip_search.textChanged.connect(self._render_ip_table)
+        top.addWidget(self.ip_search, 2)
+        rows.addLayout(top)
+
+        # row 2: which services to ask + buttons
+        tools = QHBoxLayout()
+        tools.setSpacing(12)
+        ask_lbl = QLabel("Look up with:")
+        ask_lbl.setStyleSheet(label_style)
+        tools.addWidget(ask_lbl)
+        self.ip_provider_boxes: dict[str, QCheckBox] = {}
+        for slug, text, _needs_key in IP_PROVIDERS:
+            box = QCheckBox(text)
+            box.setStyleSheet("color: #e2e8f0; font-size: 11px;")
+            self.ip_provider_boxes[slug] = box
+            tools.addWidget(box)
+        tools.addStretch()
+        rows.addLayout(tools)
+
+        actions = QHBoxLayout()
+        actions.setSpacing(10)
+        self.ip_analyse_all_btn = QPushButton("🔎 Analyse all real IPs")
+        self.ip_analyse_all_btn.clicked.connect(lambda: self.analyse_ips(selected_only=False))
+        self.ip_analyse_sel_btn = QPushButton("Analyse selected")
+        self.ip_analyse_sel_btn.clicked.connect(lambda: self.analyse_ips(selected_only=True))
+        self.ip_stop_btn = QPushButton("■ Stop")
+        self.ip_stop_btn.setEnabled(False)
+        self.ip_stop_btn.clicked.connect(self.stop_ip_lookups)
+        for btn in (self.ip_analyse_all_btn, self.ip_analyse_sel_btn, self.ip_stop_btn):
+            btn.setFixedHeight(32)
+            btn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+            actions.addWidget(btn)
+        self.ip_analyse_all_btn.setStyleSheet("""
+            QPushButton { background-color: rgba(0, 240, 255, 0.12); color: #00f0ff; border: 1px solid #00f0ff;
+                          border-radius: 6px; font-size: 12px; font-weight: 700; padding: 4px 14px; }
+            QPushButton:hover { background-color: #00f0ff; color: #0d1117; }
+            QPushButton:disabled { color: #475569; border-color: #334155; background: transparent; }
+        """)
+        self.ip_progress_label = QLabel("")
+        self.ip_progress_label.setStyleSheet("color: #94a3b8; font-size: 11px;")
+        actions.addWidget(self.ip_progress_label, 1)
+        rows.addLayout(actions)
+        layout.addWidget(bar)
+
+        self.ip_summary_label = QLabel(NO_SCAN_TEXT)
+        self.ip_summary_label.setStyleSheet("color: #94a3b8; font-size: 12px; font-weight: 600;")
+        layout.addWidget(self.ip_summary_label)
+
+        # table (left) + details (right)
+        split = QSplitter(Qt.Orientation.Horizontal)
+        self.ip_table = QTableWidget()
+        self.ip_table.setObjectName("iocTable")
+        headers = ["IP address", "Real?", "Found in", "Mails", "Location", "Network / ISP",
+                   "Abuse", "VirusTotal", "Shodan", "Verdict"]
+        self.ip_table.setColumnCount(len(headers))
+        self.ip_table.setHorizontalHeaderLabels(headers)
+        self.ip_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.ip_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.ip_table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        self.ip_table.setShowGrid(False)
+        self.ip_table.setSortingEnabled(True)
+        self.ip_table.verticalHeader().setVisible(False)
+        self.ip_table.setWordWrap(False)
+        hdr = self.ip_table.horizontalHeader()
+        hdr.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+        hdr.setStretchLastSection(True)
+        for col, width in enumerate((140, 150, 170, 64, 170, 180, 120, 116, 150, 90)):
+            self.ip_table.setColumnWidth(col, width)
+        self.ip_table.itemSelectionChanged.connect(self.on_ip_selected)
+        split.addWidget(self.ip_table)
+
+        panel = QFrame()
+        panel.setObjectName("rightSidebar")
+        panel.setMinimumWidth(330)
+        panel.setMaximumWidth(440)
+        pl = QVBoxLayout(panel)
+        pl.setContentsMargins(16, 14, 16, 14)
+        title = QLabel("IP DETAILS")
+        title.setObjectName("rightSidebarTitle")
+        pl.addWidget(title)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.setStyleSheet("background: transparent;")
+        content = QWidget()
+        self.ip_detail_box = QVBoxLayout(content)
+        self.ip_detail_box.setContentsMargins(0, 0, 0, 0)
+        self.ip_detail_box.setSpacing(10)
+        scroll.setWidget(content)
+        pl.addWidget(scroll)
+        split.addWidget(panel)
+        split.setStretchFactor(0, 1)
+        split.setStretchFactor(1, 0)
+        split.setCollapsible(0, False)
+        split.setSizes([1100, 380])
+        layout.addWidget(split, 1)
+        self._show_ip_details(None)
+        return tab
+
+    def _refresh_ip_provider_boxes(self) -> None:
+        """Services that need a key can only be ticked once the key is set (Config page)."""
+        for slug, _text, needs_key in IP_PROVIDERS:
+            box = self.ip_provider_boxes[slug]
+            has_key = (not needs_key) or bool(get_api_key(slug))
+            box.setEnabled(has_key)
+            if not has_key:
+                box.setChecked(False)
+                box.setToolTip("Add the API key on the Config page first")
+            else:
+                box.setToolTip("")
+                if not box.property("touched"):
+                    box.setChecked(True)
+                    box.setProperty("touched", True)
+
+    def _fill_ip_source_combo(self) -> None:
+        """The scan in memory, every saved IOC file (newest first) and "Browse..."."""
+        previous = self.ip_source_combo.currentData()
+        if previous == BROWSE:
+            previous = self._ip_source_shown
+        files = [str(p) for p in list_saved()[1]]
+        files += [f for f in self._ip_extra_files if f not in files]
+        self.ip_source_combo.blockSignals(True)
+        self.ip_source_combo.clear()
+        if self.session is not None:
+            self.ip_source_combo.addItem("Current scan", CURRENT_SCAN)
+        for f in files:
+            path = Path(f)
+            self.ip_source_combo.addItem(f"{stamp_label(path.stem.removeprefix('iocs_'))}   -   {path.name}", f)
+            self.ip_source_combo.setItemData(self.ip_source_combo.count() - 1, f, Qt.ItemDataRole.ToolTipRole)
+        if self.ip_source_combo.count() == 0:
+            self.ip_source_combo.addItem("(no scan and no saved IOC file)", None)
+        self.ip_source_combo.addItem("📂  Browse for an IOC file...", BROWSE)
+        default = CURRENT_SCAN if self.session is not None else (files[0] if files else None)
+        if self.session is not self._ip_seen_session:
+            previous = None                                  # a new scan (or none any more): show it
+            self._ip_seen_session = self.session
+        index = self.ip_source_combo.findData(previous) if previous else -1
+        if index < 0:
+            index = self.ip_source_combo.findData(default) if default else 0
+        self.ip_source_combo.setCurrentIndex(max(0, index))
+        self.ip_source_combo.blockSignals(False)
+        self._ip_source_shown = self.ip_source_combo.currentData()
+
+    def on_ip_source_changed(self) -> None:
+        if self.ip_source_combo.currentData() == BROWSE:
+            path = self._ask_csv("Choose an IOC CSV file", "ioc", "IOC files (iocs_*.csv)")
+            if not path:
+                self._select_data(self.ip_source_combo, self._ip_source_shown)
+                return
+            if path not in self._ip_extra_files:
+                self._ip_extra_files.append(path)
+            self._fill_ip_source_combo()
+            self._select_data(self.ip_source_combo, path)
+        self._ip_source_shown = self.ip_source_combo.currentData()
+        self.load_ip_data(refill=False)
+
+    def load_ip_data(self, refill: bool = True) -> None:
+        """Collect the IPs of the chosen source and redraw the table."""
+        if refill:
+            self._fill_ip_source_combo()
+        source = self.ip_source_combo.currentData()
+        self._ip_source_session = None
+        error = ""
+        if source == CURRENT_SCAN and self.session is not None:
+            self._ip_source_session = self.session
+            self._ip_records = ips_from_session(self.session)
+            for rec in self._ip_records:                     # lookups already made on the Dash page
+                if rec.ioc_id is None:
+                    continue
+                for row in self.session.enrichments_for(rec.ioc_id):
+                    self._ip_lookups.setdefault(rec.ip, {}).setdefault(
+                        row["provider"], result_from_row(row, rec.ioc_type, rec.ip))
+        elif source and source != BROWSE:
+            try:
+                self._ip_records = ips_from_ioc_file(source)
+            except (OSError, ValueError) as exc:
+                self._ip_records = []
+                error = f"Could not read {Path(source).name}: {exc}"
+        else:
+            self._ip_records = []
+        self._render_ip_table()
+        if error:
+            self.ip_summary_label.setText(error)
+
+    def _ip_matches(self, rec: IpRecord, info: IpSummary, mode: str, needle: str) -> bool:
+        if mode == "anon" and (not rec.kind.real or realness(rec.kind, info)[1] != "warn"):
+            return False
+        if mode == "real" and not rec.kind.real:
+            return False
+        if mode == "fake" and rec.kind.real:
+            return False
+        if mode == "flagged" and info.verdict not in ("malicious", "suspicious"):
+            return False
+        if mode == "new" and (rec.ip in self._ip_lookups or not rec.kind.real):
+            return False
+        if needle:
+            hay = " ".join([rec.ip, rec.kind.label, info.location, info.network, " ".join(info.flags)]).lower()
+            return needle in hay
+        return True
+
+    def _render_ip_table(self) -> None:
+        records = self._ip_records
+        mode = self.ip_filter_combo.currentData() or "all"
+        needle = self.ip_search.text().strip().lower()
+        summaries = {r.ip: summarize(self._ip_lookups.get(r.ip, {})) for r in records}
+        shown = [r for r in records if self._ip_matches(r, summaries[r.ip], mode, needle)]
+
+        selected = {self.ip_table.item(i.row(), 0).text() for i in self.ip_table.selectionModel().selectedRows()
+                    if self.ip_table.item(i.row(), 0)} if self.ip_table.rowCount() else set()
+        self.ip_table.setSortingEnabled(False)
+        self.ip_table.blockSignals(True)
+        self.ip_table.setRowCount(len(shown))
+        mono = QFont("Consolas", 10)
+        for row, rec in enumerate(shown):
+            info = summaries[rec.ip]
+            real = rec.kind
+            real_text, real_level, real_note = realness(real, info)
+            verdict = "not real" if not real.real else info.verdict
+            if rec.ip not in self._ip_lookups and real.real:
+                verdict = "not checked"
+            cells = [rec.ip, real_text, rec.found_text, str(rec.mail_count),
+                     info.location, info.network, info.abuse, info.virustotal, info.shodan, verdict]
+            for col, text in enumerate(cells):
+                item = QTableWidgetItem(text)
+                item.setToolTip(text if col != 1 else real_note)
+                if col == 0:
+                    item.setFont(mono)
+                    item.setForeground(QColor("#f1f5f9" if real.real else "#64748b"))
+                elif col == 1:
+                    item.setForeground(QColor("#10b981" if real_level == "ok" else "#f59e0b"))
+                elif col == 3:
+                    item.setData(Qt.ItemDataRole.DisplayRole, rec.mail_count)
+                elif col == 9:
+                    item.setForeground(QColor(IP_VERDICT_COLORS.get(info.verdict, "#64748b")
+                                              if real.real and rec.ip in self._ip_lookups else "#64748b"))
+                    item.setFont(QFont("Segoe UI", 9, QFont.Weight.Bold))
+                self.ip_table.setItem(row, col, item)
+            if rec.ip in selected:
+                self.ip_table.selectRow(row)
+        self.ip_table.blockSignals(False)
+        self.ip_table.setSortingEnabled(True)
+
+        real_count = sum(1 for r in records if r.kind.real)
+        checked = sum(1 for r in records if r.ip in self._ip_lookups)
+        flagged = sum(1 for r in records if summaries[r.ip].verdict in ("malicious", "suspicious"))
+        countries = {summaries[r.ip].location.rsplit(", ", 1)[-1] for r in records if summaries[r.ip].location}
+        if records:
+            self.ip_summary_label.setText(
+                f"{len(records)} IPs  |  {real_count} real (public)  |  {len(records) - real_count} not real "
+                f"(private / reserved)  |  {checked} looked up  |  {len(countries)} countries  |  "
+                f"{flagged} flagged  |  showing {len(shown)}")
+        else:
+            self.ip_summary_label.setText(NO_SCAN_TEXT if self.ip_source_combo.currentData() in (None, CURRENT_SCAN)
+                                          else "This IOC file has no IP addresses.")
+        self.ip_analyse_all_btn.setEnabled(real_count > 0 and self._ip_worker is None)
+        self.ip_analyse_sel_btn.setEnabled(bool(records) and self._ip_worker is None)
+
+    def _selected_ips(self) -> list[str]:
+        return [self.ip_table.item(i.row(), 0).text() for i in self.ip_table.selectionModel().selectedRows()
+                if self.ip_table.item(i.row(), 0)]
+
+    def analyse_ips(self, selected_only: bool = False) -> None:
+        """Look the (selected or all) real IPs up at the ticked services, in the background."""
+        if self._ip_worker is not None:
+            return
+        providers = [slug for slug, box in self.ip_provider_boxes.items() if box.isChecked() and box.isEnabled()]
+        if not providers:
+            QMessageBox.information(self, "IP Analysis", "Tick at least one service under \"Look up with\".")
+            return
+        wanted = set(self._selected_ips()) if selected_only else None
+        targets = [(r.ip, r.ioc_type) for r in self._ip_records
+                   if r.kind.real and (wanted is None or r.ip in wanted)]
+        skipped = len(wanted) - len(targets) if wanted is not None else 0
+        if not targets:
+            QMessageBox.information(self, "IP Analysis", "Select at least one real (public) IP. Private and "
+                                    "reserved IPs are never sent to an online service.")
+            return
+        worker = IpLookupWorker(targets, providers, parent=self)
+        worker.looked_up.connect(self.on_ip_looked_up)
+        worker.progress.connect(lambda done, total, ip: self.ip_progress_label.setText(
+            f"Looking up {done + 1} of {total}: {ip}" if ip else f"Done: {total} IPs looked up"))
+        worker.finished_all.connect(self.on_ip_lookups_finished)
+        self._ip_worker = worker
+        self.ip_stop_btn.setEnabled(True)
+        self.ip_analyse_all_btn.setEnabled(False)
+        self.ip_analyse_sel_btn.setEnabled(False)
+        if skipped:
+            self.statusBar().showMessage(f"{skipped} private / reserved IP(s) skipped: never sent online", 6000)
+        worker.start()
+
+    def stop_ip_lookups(self) -> None:
+        if self._ip_worker is not None:
+            self._ip_worker.cancel()
+            self.ip_progress_label.setText("Stopping after the current IP...")
+
+    def on_ip_looked_up(self, ip: str, results: dict[str, EnrichmentResult]) -> None:
+        self._ip_lookups.setdefault(ip, {}).update(results)
+        session = self._ip_source_session
+        rec = next((r for r in self._ip_records if r.ip == ip), None)
+        if session is not None and rec is not None and rec.ioc_id is not None:
+            for result in results.values():              # the Dash page scores use them too
+                if result.success:
+                    session.add_enrichment(rec.ioc_id, **lookup_fields(result))
+            self._load_score_cache = None
+        self._render_ip_table()
+        if ip in self._selected_ips():
+            self._show_ip_details(ip)
+
+    def on_ip_lookups_finished(self, cancelled: bool) -> None:
+        self._ip_worker = None
+        self.ip_stop_btn.setEnabled(False)
+        if cancelled:
+            self.ip_progress_label.setText("Stopped.")
+        self._render_ip_table()
+
+    def on_ip_selected(self) -> None:
+        ips = self._selected_ips()
+        self._show_ip_details(ips[0] if ips else None)
+
+    def _show_ip_details(self, ip: str | None) -> None:
+        box = self.ip_detail_box
+        while box.count():
+            item = box.takeAt(0)
+            if item.widget():
+                item.widget().deleteLater()
+            elif item.layout():
+                lay = item.layout()
+                while lay.count():
+                    w = lay.takeAt(0).widget()
+                    if w:
+                        w.deleteLater()
+        rec = next((r for r in self._ip_records if r.ip == ip), None) if ip else None
+        if rec is None:
+            hint = QLabel("Select an IP to see whether it is real, where it is, what each service says about it "
+                          "and which mails contain it.\n\nTick the services under \"Look up with\" and press "
+                          "\"Analyse all real IPs\". Only public IPs are sent; private and reserved IPs never "
+                          "leave this computer.")
+            hint.setWordWrap(True)
+            hint.setStyleSheet("color: #64748b; font-size: 13px;")
+            box.addWidget(hint)
+            box.addStretch()
+            return
+
+        def text(value: str, style: str) -> None:
+            lbl = QLabel(value)
+            lbl.setTextFormat(Qt.TextFormat.PlainText)
+            lbl.setWordWrap(True)
+            lbl.setStyleSheet(style)
+            box.addWidget(lbl)
+
+        results = self._ip_lookups.get(rec.ip, {})
+        info = summarize(results)
+        kind = rec.kind
+        text(rec.ip, "color: #f1f5f9; font-size: 17px; font-weight: 800; font-family: Consolas, monospace;")
+        real_text, real_level, real_note = realness(kind, info)
+        text(("✓ REAL INTERNET ADDRESS" if kind.real else f"✕ NOT A REAL INTERNET ADDRESS ({kind.label})")
+             + ("" if real_level == "ok" or not kind.real else f"  -  {real_text.lstrip('⚠ ').upper()}"),
+             f"color: {'#10b981' if real_level == 'ok' else '#f59e0b'}; font-size: 11px; font-weight: 800;")
+        text(real_note, "color: #94a3b8; font-size: 12px;")
+        if kind.real and results:
+            text(f"Verdict: {info.verdict.upper()}",
+                 f"color: {IP_VERDICT_COLORS.get(info.verdict, '#94a3b8')}; font-size: 13px; font-weight: 800;")
+
+        facts = [("Found in", rec.found_text), ("Mails", str(rec.mail_count))]
+        if info.location:
+            facts.append(("Location", info.location))
+        ipinfo = results.get("ipinfo")
+        if ipinfo is not None and ipinfo.success:
+            raw = ipinfo.raw
+            for key, label in (("loc", "Coordinates"), ("hostname", "Host name"), ("timezone", "Time zone")):
+                if raw.get(key):
+                    facts.append((label, str(raw[key])))
+        if info.network:
+            facts.append(("Network / ISP", info.network))
+        if info.abuse:
+            facts.append(("AbuseIPDB", info.abuse))
+        if info.virustotal:
+            facts.append(("VirusTotal", info.virustotal))
+        if info.shodan:
+            facts.append(("Shodan", info.shodan))
+        if info.flags:
+            facts.append(("Tags", ", ".join(info.flags)))
+        facts_table = self._flow_table(["", ""], facts, max_height=6 + 28 * len(facts))
+        facts_table.horizontalHeader().setVisible(False)
+        facts_table.setMinimumHeight(6 + 28 * len(facts))
+        box.addWidget(facts_table)
+        for err in info.errors:
+            text("⚠ " + err, "color: #f59e0b; font-size: 11px;")
+
+        buttons = QHBoxLayout()
+        copy_btn = QPushButton("📋 Copy")
+        copy_btn.clicked.connect(lambda: QApplication.clipboard().setText(rec.ip))
+        defang_btn = QPushButton("🛡️ Copy defanged")
+        defang_btn.clicked.connect(lambda: QApplication.clipboard().setText(defang(rec.ip)))
+        buttons.addWidget(copy_btn)
+        buttons.addWidget(defang_btn)
+        box.addLayout(buttons)
+
+        if kind.real:
+            box.addWidget(self._flow_heading("OPEN IN YOUR BROWSER (only the IP is sent)"))
+            for i in range(0, len(LOOKUP_SITES), 3):
+                line = QHBoxLayout()
+                for name, url in LOOKUP_SITES[i:i + 3]:
+                    btn = QPushButton(name)
+                    btn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+                    btn.clicked.connect(lambda _c=False, u=url: QDesktopServices.openUrl(QUrl(u.format(ip=rec.ip))))
+                    line.addWidget(btn)
+                box.addLayout(line)
+
+        session = self._ip_source_session
+        if session is not None and rec.mail_ids:
+            mails = [m for m in (session.mail(i) for i in sorted(rec.mail_ids)) if m]
+            self._drawer_mail_table_into(box, mails, f"MAILS WITH THIS IP ({len(mails)})")
+        elif rec.mail_files:
+            box.addWidget(self._flow_heading(f"MAIL FILES ({len(rec.mail_files)})"))
+            box.addWidget(self._flow_table(["File", ""], [(f, "") for f in sorted(rec.mail_files)]))
+        box.addStretch()
+
+    def _drawer_mail_table_into(self, box: QVBoxLayout, mails: list[dict[str, Any]], title: str) -> None:
+        box.addWidget(self._flow_heading(title))
+        box.addWidget(self._flow_table(
+            ["Subject", "From"],
+            [(mail_subject(m) or str(m.get("filename") or "(no subject)"),
+              (s if len(s := mail_sender(m)) <= 28 else s[:27] + "…")) for m in mails[:300]],
+            max_height=300))
+
     def load_intel_data(self) -> None:
         """Refresh API status, this scan's lookups, and observed ATT&CK techniques."""
         session = self.session
@@ -2216,7 +2759,7 @@ class DashboardWindow(QMainWindow):
             mal_cnt = p_stats.get("malicious", 0)
 
             key = get_api_key(slug)
-            if slug == "rdap":
+            if slug in ("rdap", "shodan") or (slug == "ipinfo" and not key):
                 status_lbl.setText("● Active (Public Feed)")
                 status_lbl.setStyleSheet("font-size: 11px; font-weight: 600; color: #10b981;")
             elif key:
@@ -2273,6 +2816,9 @@ class DashboardWindow(QMainWindow):
 
             self.mitre_table.setRowHeight(row_idx, 34)
 
+        self._refresh_ip_provider_boxes()
+        self.load_ip_data()
+
     def handle_test_feed_connectivity(self, provider_slug: str) -> None:
         """Run connectivity check against the provider API."""
         self.statusBar().showMessage(f"Testing {provider_slug} connectivity...", 4000)
@@ -2299,6 +2845,10 @@ class DashboardWindow(QMainWindow):
             elif provider_slug == "rdap":
                 p = RDAPProvider()
                 ok, msg = p.test_connectivity()
+            elif provider_slug == "ipinfo":
+                ok, msg = IPinfoProvider(get_api_key("ipinfo")).test_connectivity()
+            elif provider_slug == "shodan":
+                ok, msg = ShodanInternetDBProvider().test_connectivity()
         except Exception as exc:  # noqa: BLE001
             ok, msg = False, str(exc)
 
@@ -2354,6 +2904,7 @@ class DashboardWindow(QMainWindow):
             ("abuseipdb", "AbuseIPDB API Key"),
             ("otx", "AlienVault OTX API Key"),
             ("abusech", "abuse.ch Auth-Key (URLhaus / ThreatFox / MalwareBazaar)"),
+            ("ipinfo", "IPinfo token (optional: more location lookups per day)"),
         ]:
             row = QVBoxLayout()
             row.setSpacing(4)

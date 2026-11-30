@@ -20,10 +20,12 @@ from typing import TYPE_CHECKING, Any
 from .abusech import AbuseCHProvider
 from .abuseipdb import AbuseIPDBProvider
 from .base import BaseProvider
+from .ipinfo import IPinfoProvider
 from .keys import get_api_key
 from .models import EnrichmentResult
 from .otx import OTXProvider
 from .rdap import RDAPProvider
+from .shodan import ShodanInternetDBProvider
 from .virustotal import VirusTotalProvider
 
 if TYPE_CHECKING:
@@ -40,6 +42,8 @@ _PROVIDER_CLASSES: dict[str, type[BaseProvider]] = {
     "abusech":    AbuseCHProvider,
     "otx":        OTXProvider,
     "rdap":       RDAPProvider,
+    "ipinfo":     IPinfoProvider,             # IPs only, no key needed
+    "shodan":     ShodanInternetDBProvider,   # IPs only, no key needed
 }
 
 

@@ -14,6 +14,9 @@ ScanWorker
 
 EnrichWorker
     Looks one indicator up at the threat-intel providers and re-scores it.
+
+IpLookupWorker
+    Looks a list of IP addresses up at the chosen providers (IP page).
 """
 from __future__ import annotations
 
@@ -170,3 +173,45 @@ class EnrichWorker(QThread):
             })
         except Exception as exc:  # noqa: BLE001
             self.error.emit(str(exc))
+
+
+class IpLookupWorker(QThread):
+    """Look IPs up one after the other; cancellable between IPs.
+
+    Signals
+    -------
+    looked_up(ip: str, results: dict)
+        ``provider -> EnrichmentResult`` of one IP.
+    progress(done: int, total: int, ip: str)
+    finished_all(cancelled: bool)
+    """
+
+    looked_up: pyqtSignal = pyqtSignal(str, dict)
+    progress: pyqtSignal = pyqtSignal(int, int, str)
+    finished_all: pyqtSignal = pyqtSignal(bool)
+
+    def __init__(self, ips: list[tuple[str, str]], providers: list[str], parent: Any = None) -> None:
+        super().__init__(parent)
+        self._ips = list(ips)                 # (ip, ioc_type)
+        self._providers = list(providers)
+        self._cancel = False
+
+    def cancel(self) -> None:
+        self._cancel = True
+
+    def run(self) -> None:
+        from core.enrichment.manager import EnrichmentManager
+
+        manager = EnrichmentManager(providers=self._providers)
+        total = len(self._ips)
+        for done, (ip, ioc_type) in enumerate(self._ips):
+            if self._cancel:
+                break
+            self.progress.emit(done, total, ip)
+            try:
+                results = manager.enrich_ioc(0, ioc_type, ip, provider_names=self._providers, force_refresh=True)
+            except Exception:  # noqa: BLE001 - the manager already turns provider errors into results
+                results = []
+            self.looked_up.emit(ip, {r.provider: r for r in results})
+        self.progress.emit(total, total, "")
+        self.finished_all.emit(self._cancel)
