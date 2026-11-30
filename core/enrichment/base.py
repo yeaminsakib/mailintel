@@ -39,8 +39,8 @@ class BaseProvider(ABC):
     ----------
     api_key : str or None
         Provider API key (``None`` for keyless providers like RDAP).
-    timeout : float
-        HTTP request timeout in seconds.
+    timeout : float or None
+        HTTP request timeout in seconds (``None`` = the user's setting).
     max_retries : int
         Maximum number of retries on transient errors (429 / 5xx).
     """
@@ -56,9 +56,13 @@ class BaseProvider(ABC):
     def __init__(
         self,
         api_key: str | None = None,
-        timeout: float = 15.0,
+        timeout: float | None = None,
         max_retries: int = 3,
     ) -> None:
+        if timeout is None:                     # the "wait at most" setting of the Config page
+            from core import settings
+
+            timeout = float(settings.get("lookup_timeout"))
         self._api_key = api_key
         self._timeout = timeout
         self._max_retries = max_retries

@@ -14,9 +14,10 @@ import sys
 from PyQt6.QtGui import QFont
 from PyQt6.QtWidgets import QApplication, QFileDialog, QMessageBox
 
+from app import theme
 from app.dashboard import DashboardWindow
-from app.theme import DARK_THEME_QSS
 from app.workers import ScanWorker
+from core import settings
 from core.scan import ScanSession
 
 
@@ -39,8 +40,15 @@ def handle_select_folder_and_analyze(window: DashboardWindow) -> None:
 
     window.show_scan_progress()
 
-    # Parented to the window so Qt handles cleanup
-    worker = ScanWorker(folder_path=folder_path, parent=window)
+    # Parented to the window so Qt handles cleanup; the scan follows the Config page settings
+    prefs = settings.load()
+    worker = ScanWorker(
+        folder_path=folder_path,
+        parent=window,
+        recursive=prefs["scan_subfolders"],
+        max_file_bytes=prefs["max_file_mb"] * 1024 * 1024,
+        save=prefs["save_scans"],
+    )
     window.cancel_button.clicked.connect(worker.cancel)
     worker.progress.connect(window.update_scan_progress)
 
@@ -65,7 +73,7 @@ def main() -> None:
     app = QApplication(sys.argv)
     app.setApplicationName("MailIntel")
     app.setFont(QFont("Segoe UI", 10))
-    app.setStyleSheet(DARK_THEME_QSS)
+    theme.apply_theme(settings.get("theme"))     # dark or light, chosen on the Config page
 
     # The window starts empty; data appears after a folder is scanned.
     window = DashboardWindow()

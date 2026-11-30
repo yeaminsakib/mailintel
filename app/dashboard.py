@@ -23,9 +23,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-import yaml
 from PyQt6.QtCore import QPoint, Qt, QUrl
-from PyQt6.QtGui import QColor, QCursor, QDesktopServices, QFont, QKeySequence, QShortcut
+from PyQt6.QtGui import QCursor, QDesktopServices, QFont, QKeySequence, QShortcut
 from PyQt6.QtWebEngineWidgets import QWebEngineView
 from PyQt6.QtWidgets import (
     QAbstractItemView,
@@ -59,8 +58,11 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from app.config_page import WEIGHTS_PATH, ConfigPage, test_service
 from app.graph_view import GraphPage
 from app.header_page import HeaderAnalysisPage
+from app.theme import color as theme_color
+from app.theme import translate as theme_translate
 from app.workers import EnrichWorker, IpLookupWorker
 from core.correlation import (
     Campaign,
@@ -97,16 +99,9 @@ from core.correlation.flows import (
     build_flows,
     parse_recipient_node_id,
 )
-from core.enrichment.abusech import AbuseCHProvider
-from core.enrichment.abuseipdb import AbuseIPDBProvider
-from core.enrichment.ipinfo import IPinfoProvider
-from core.enrichment.keys import get_api_key, set_api_key
+from core.enrichment.keys import get_api_key
 from core.enrichment.manager import lookup_fields, result_from_row
 from core.enrichment.models import EnrichmentResult
-from core.enrichment.otx import OTXProvider
-from core.enrichment.rdap import RDAPProvider
-from core.enrichment.shodan import ShodanInternetDBProvider
-from core.enrichment.virustotal import VirusTotalProvider
 from core.ioc.defang import defang
 from core.ioc.flags import describe_flags
 from core.ipintel import (
@@ -129,8 +124,6 @@ logger = logging.getLogger(__name__)
 # Paths resolved relative to project root
 _PROJECT_ROOT: Path = Path(__file__).resolve().parent.parent
 _DATA_DIR: Path = _PROJECT_ROOT / "data"
-_WHITELIST_PATH: Path = _DATA_DIR / "whitelist.yaml"
-_WEIGHTS_PATH: Path = _DATA_DIR / "scoring_weights.yaml"
 
 
 #: A mail is "HIGH RISK" from this score on (same line as the HIGH / CRITICAL severities).
@@ -894,7 +887,7 @@ class DashboardWindow(QMainWindow):
 
             type_item = QTableWidgetItem(ioc["type"])
             type_item.setFont(QFont("Segoe UI", 9))
-            type_item.setForeground(QColor("#94a3b8"))
+            type_item.setForeground(theme_color("#94a3b8"))
             self.ioc_table.setItem(row_idx, 1, type_item)
 
             badge_widget = QWidget()
@@ -910,7 +903,7 @@ class DashboardWindow(QMainWindow):
                 text += f"  ({risk['high']} of {risk['total']} mails)"
             risk_item = QTableWidgetItem(text)
             risk_item.setFont(QFont("Segoe UI", 9, QFont.Weight.Bold))
-            risk_item.setForeground(QColor("#ef4444" if high else "#10b981"))
+            risk_item.setForeground(theme_color("#ef4444" if high else "#10b981"))
             risk_item.setToolTip(
                 f"Riskiest mail containing it scores {risk['max']:.0f}/100 "
                 f"(HIGH RISK from {MAIL_HIGH_RISK_SCORE:.0f}). "
@@ -925,7 +918,7 @@ class DashboardWindow(QMainWindow):
 
             seen_item = QTableWidgetItem(last_seen.replace("T", " "))
             seen_item.setFont(QFont("Segoe UI", 9))
-            seen_item.setForeground(QColor("#64748b"))
+            seen_item.setForeground(theme_color("#64748b"))
             self.ioc_table.setItem(row_idx, 5, seen_item)
 
             self.ioc_table.setRowHeight(row_idx, 38)
@@ -1877,7 +1870,7 @@ class DashboardWindow(QMainWindow):
                 page.nodeDeselected.connect(self.on_graph_node_deselected)
                 self.graph_web_view.setPage(page)
                 self._graph_page = page
-            self.graph_web_view.setHtml(html)
+            self.graph_web_view.setHtml(theme_translate(html))
 
         self.on_graph_node_deselected()
 
@@ -2556,13 +2549,13 @@ class DashboardWindow(QMainWindow):
                 item.setToolTip(text if col != 1 else real_note)
                 if col == 0:
                     item.setFont(mono)
-                    item.setForeground(QColor("#f1f5f9" if real.real else "#64748b"))
+                    item.setForeground(theme_color("#f1f5f9" if real.real else "#64748b"))
                 elif col == 1:
-                    item.setForeground(QColor("#10b981" if real_level == "ok" else "#f59e0b"))
+                    item.setForeground(theme_color("#10b981" if real_level == "ok" else "#f59e0b"))
                 elif col == 3:
                     item.setData(Qt.ItemDataRole.DisplayRole, rec.mail_count)
                 elif col == 9:
-                    item.setForeground(QColor(IP_VERDICT_COLORS.get(info.verdict, "#64748b")
+                    item.setForeground(theme_color(IP_VERDICT_COLORS.get(info.verdict, "#64748b")
                                               if real.real and rec.ip in self._ip_lookups else "#64748b"))
                     item.setFont(QFont("Segoe UI", 9, QFont.Weight.Bold))
                 self.ip_table.setItem(row, col, item)
@@ -2789,7 +2782,7 @@ class DashboardWindow(QMainWindow):
         for row_idx, tech in enumerate(all_techs):
             tid_item = QTableWidgetItem(tech.technique_id)
             tid_item.setFont(QFont("Consolas", 10, QFont.Weight.Bold))
-            tid_item.setForeground(QColor("#00f0ff"))
+            tid_item.setForeground(theme_color("#00f0ff"))
             self.mitre_table.setItem(row_idx, 0, tid_item)
 
             name_item = QTableWidgetItem(tech.name)
@@ -2798,12 +2791,12 @@ class DashboardWindow(QMainWindow):
 
             tactic_item = QTableWidgetItem(tech.tactic)
             tactic_item.setFont(QFont("Segoe UI", 9))
-            tactic_item.setForeground(QColor("#a78bfa"))
+            tactic_item.setForeground(theme_color("#a78bfa"))
             self.mitre_table.setItem(row_idx, 2, tactic_item)
 
             tag_item = QTableWidgetItem(tech.behaviour_tag)
             tag_item.setFont(QFont("Consolas", 9))
-            tag_item.setForeground(QColor("#94a3b8"))
+            tag_item.setForeground(theme_color("#94a3b8"))
             self.mitre_table.setItem(row_idx, 3, tag_item)
 
             # Real observation verdict
@@ -2818,7 +2811,7 @@ class DashboardWindow(QMainWindow):
 
             st_item = QTableWidgetItem(obs_detail)
             st_item.setFont(QFont("Segoe UI", 9, QFont.Weight.Bold))
-            st_item.setForeground(QColor("#10b981" if is_observed else "#64748b"))
+            st_item.setForeground(theme_color("#10b981" if is_observed else "#64748b"))
             self.mitre_table.setItem(row_idx, 4, st_item)
 
             self.mitre_table.setRowHeight(row_idx, 34)
@@ -2829,35 +2822,8 @@ class DashboardWindow(QMainWindow):
     def handle_test_feed_connectivity(self, provider_slug: str) -> None:
         """Run connectivity check against the provider API."""
         self.statusBar().showMessage(f"Testing {provider_slug} connectivity...", 4000)
-        ok = False
-        msg = ""
-
-        try:
-            if provider_slug == "virustotal":
-                key = get_api_key("virustotal")
-                p = VirusTotalProvider(key)
-                ok, msg = p.test_connectivity()
-            elif provider_slug == "abuseipdb":
-                key = get_api_key("abuseipdb")
-                p = AbuseIPDBProvider(key)
-                ok, msg = p.test_connectivity()
-            elif provider_slug == "otx":
-                key = get_api_key("otx")
-                p = OTXProvider(key)
-                ok, msg = p.test_connectivity()
-            elif provider_slug == "abusech":
-                key = get_api_key("abusech")
-                p = AbuseCHProvider(key)
-                ok, msg = p.test_connectivity()
-            elif provider_slug == "rdap":
-                p = RDAPProvider()
-                ok, msg = p.test_connectivity()
-            elif provider_slug == "ipinfo":
-                ok, msg = IPinfoProvider(get_api_key("ipinfo")).test_connectivity()
-            elif provider_slug == "shodan":
-                ok, msg = ShodanInternetDBProvider().test_connectivity()
-        except Exception as exc:  # noqa: BLE001
-            ok, msg = False, str(exc)
+        key = get_api_key(provider_slug) if provider_slug not in ("rdap", "shodan") else None
+        ok, msg = test_service(provider_slug, key)
 
         icon = "✓" if ok else "✕"
         QMessageBox.information(
@@ -2866,256 +2832,30 @@ class DashboardWindow(QMainWindow):
         self.load_intel_data()
 
     # =========================================================================
-    # PAGE 3: CONFIG PAGE (API KEYS, WHITELIST, SCORE WEIGHTS)
+    # PAGE 3: CONFIG PAGE (app/config_page.py)
     # =========================================================================
-    def create_config_page(self) -> QWidget:
-        page = QWidget()
-        page.setObjectName("contentContainer")
-        layout = QVBoxLayout(page)
-        layout.setContentsMargins(28, 22, 28, 22)
-        layout.setSpacing(14)
-
-        h = QLabel("System Configuration & Heuristics")
-        h.setObjectName("headerTitle")
-        sub = QLabel("API keys via OS keyring, context-aware whitelist editor, and scoring model weights")
-        sub.setObjectName("headerSubtitle")
-        layout.addWidget(h)
-        layout.addWidget(sub)
-
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setFrameShape(QFrame.Shape.NoFrame)
-        scroll.setStyleSheet("background: transparent;")
-
-        container = QWidget()
-        c_layout = QVBoxLayout(container)
-        c_layout.setContentsMargins(0, 0, 0, 0)
-        c_layout.setSpacing(16)
-
-        # 1. API Keys Management Card
-        api_card = QFrame()
-        api_card.setObjectName("tableContainer")
-        ac_layout = QVBoxLayout(api_card)
-        ac_layout.setContentsMargins(18, 14, 18, 14)
-        ac_layout.setSpacing(12)
-
-        ac_title = QLabel("THREAT INTELLIGENCE API KEYS (SECURE OS KEYRING)")
-        ac_title.setObjectName("sectionTitle")
-        ac_layout.addWidget(ac_title)
-
-        self.key_inputs: dict[str, QLineEdit] = {}
-        self.key_status_labels: dict[str, QLabel] = {}
-
-        for slug, label in [
-            ("virustotal", "VirusTotal v3 API Key"),
-            ("abuseipdb", "AbuseIPDB API Key"),
-            ("otx", "AlienVault OTX API Key"),
-            ("abusech", "abuse.ch Auth-Key (URLhaus / ThreatFox / MalwareBazaar)"),
-            ("ipinfo", "IPinfo token (optional: more location lookups per day)"),
-        ]:
-            row = QVBoxLayout()
-            row.setSpacing(4)
-            lbl = QLabel(label)
-            lbl.setStyleSheet("font-size: 11px; font-weight: 700; color: #cbd5e1;")
-            row.addWidget(lbl)
-
-            input_row = QHBoxLayout()
-            inp = QLineEdit()
-            inp.setObjectName("searchBar")
-            inp.setEchoMode(QLineEdit.EchoMode.Password)
-            inp.setPlaceholderText(f"Paste your {label} here...")
-            inp.setFixedHeight(36)
-            input_row.addWidget(inp, 1)
-
-            save_btn = QPushButton("Save Key")
-            save_btn.setFixedHeight(36)
-            save_btn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
-            save_btn.setStyleSheet("""
-                QPushButton {
-                    background: rgba(0, 240, 255, 0.15); color: #00f0ff; border: 1px solid #00f0ff;
-                    border-radius: 6px; font-weight: 700; font-size: 11px; padding: 0px 14px;
-                }
-                QPushButton:hover { background: #00f0ff; color: #0a0e17; }
-            """)
-            save_btn.clicked.connect(lambda _, p=slug: self.handle_save_api_key(p))
-            input_row.addWidget(save_btn)
-
-            test_btn = QPushButton("Test")
-            test_btn.setFixedHeight(36)
-            test_btn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
-            test_btn.setStyleSheet("""
-                QPushButton {
-                    background: #1e2432; color: #94a3b8; border: 1px solid #2d3748;
-                    border-radius: 6px; font-weight: 600; font-size: 11px; padding: 0px 12px;
-                }
-                QPushButton:hover { background: #283144; color: #f1f5f9; }
-            """)
-            test_btn.clicked.connect(lambda _, p=slug: self.handle_test_feed_connectivity(p))
-            input_row.addWidget(test_btn)
-
-            row.addLayout(input_row)
-
-            st_lbl = QLabel("Status: Checking...")
-            st_lbl.setStyleSheet("color: #64748b; font-size: 11px;")
-            row.addWidget(st_lbl)
-
-            ac_layout.addLayout(row)
-            self.key_inputs[slug] = inp
-            self.key_status_labels[slug] = st_lbl
-
-        c_layout.addWidget(api_card)
-
-        # 2. Whitelist YAML Editor Card
-        wl_card = QFrame()
-        wl_card.setObjectName("tableContainer")
-        wc_layout = QVBoxLayout(wl_card)
-        wc_layout.setContentsMargins(18, 14, 18, 14)
-        wc_layout.setSpacing(10)
-
-        wc_title = QLabel("CONTEXT-AWARE WHITELIST (data/whitelist.yaml)")
-        wc_title.setObjectName("sectionTitle")
-        wc_layout.addWidget(wc_title)
-
-        wc_sub = QLabel("Edit allowed relay domains, body URL benign domains, and false-positive filter rules.")
-        wc_sub.setStyleSheet("color: #94a3b8; font-size: 11px;")
-        wc_layout.addWidget(wc_sub)
-
-        self.whitelist_editor = QPlainTextEdit()
-        self.whitelist_editor.setFixedHeight(220)
-        wc_layout.addWidget(self.whitelist_editor)
-
-        wl_btn_row = QHBoxLayout()
-        save_wl_btn = QPushButton("💾 Save Whitelist YAML")
-        save_wl_btn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
-        save_wl_btn.setStyleSheet("""
-            QPushButton {
-                background: rgba(0, 240, 255, 0.15); color: #00f0ff; border: 1px solid #00f0ff;
-                border-radius: 6px; font-weight: 700; font-size: 11px; padding: 6px 14px;
-            }
-            QPushButton:hover { background: #00f0ff; color: #0a0e17; }
-        """)
-        save_wl_btn.clicked.connect(self.handle_save_whitelist)
-        wl_btn_row.addWidget(save_wl_btn)
-
-        reload_wl_btn = QPushButton("🔄 Reload Whitelist")
-        reload_wl_btn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
-        reload_wl_btn.clicked.connect(self.handle_reload_whitelist)
-        wl_btn_row.addWidget(reload_wl_btn)
-        wl_btn_row.addStretch()
-
-        wc_layout.addLayout(wl_btn_row)
-        c_layout.addWidget(wl_card)
-
-        # 3. Score Weights YAML Editor Card
-        weights_card = QFrame()
-        weights_card.setObjectName("tableContainer")
-        wec_layout = QVBoxLayout(weights_card)
-        wec_layout.setContentsMargins(18, 14, 18, 14)
-        wec_layout.setSpacing(10)
-
-        wec_title = QLabel("RISK SCORING WEIGHTS (data/scoring_weights.yaml)")
-        wec_title.setObjectName("sectionTitle")
-        wec_layout.addWidget(wec_title)
-
-        wec_sub = QLabel("Retune point caps, thresholds, and penalty contributions without editing code.")
-        wec_sub.setStyleSheet("color: #94a3b8; font-size: 11px;")
-        wec_layout.addWidget(wec_sub)
-
-        self.weights_editor = QPlainTextEdit()
-        self.weights_editor.setFixedHeight(220)
-        wec_layout.addWidget(self.weights_editor)
-
-        w_btn_row = QHBoxLayout()
-        save_w_btn = QPushButton("💾 Save Scoring Weights")
-        save_w_btn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
-        save_w_btn.setStyleSheet("""
-            QPushButton {
-                background: rgba(0, 240, 255, 0.15); color: #00f0ff; border: 1px solid #00f0ff;
-                border-radius: 6px; font-weight: 700; font-size: 11px; padding: 6px 14px;
-            }
-            QPushButton:hover { background: #00f0ff; color: #0a0e17; }
-        """)
-        save_w_btn.clicked.connect(self.handle_save_weights)
-        w_btn_row.addWidget(save_w_btn)
-
-        reload_w_btn = QPushButton("🔄 Reload Weights")
-        reload_w_btn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
-        reload_w_btn.clicked.connect(self.handle_reload_weights)
-        w_btn_row.addWidget(reload_w_btn)
-        w_btn_row.addStretch()
-
-        wec_layout.addLayout(w_btn_row)
-        c_layout.addWidget(weights_card)
-
-        scroll.setWidget(container)
-        layout.addWidget(scroll, 1)
-
+    def create_config_page(self) -> ConfigPage:
+        page = ConfigPage(self)
+        page.keys_changed.connect(self.load_intel_data)
+        page.rules_changed.connect(self.on_rules_changed)
+        page.theme_changed.connect(self.on_theme_changed)
         return page
 
     def load_config_data(self) -> None:
-        """Load API keys status and YAML files into editors."""
-        for slug, st_lbl in self.key_status_labels.items():
-            key = get_api_key(slug)
-            if key:
-                masked = key[:4] + "••••" + key[-4:] if len(key) > 8 else "••••••••"
-                st_lbl.setText(f"✓ Configured in OS Keyring ({masked})")
-                st_lbl.setStyleSheet("color: #10b981; font-size: 11px; font-weight: 600;")
-            else:
-                st_lbl.setText("✕ Not configured")
-                st_lbl.setStyleSheet("color: #f59e0b; font-size: 11px;")
+        self.config_page.refresh()
 
-        self.handle_reload_whitelist()
-        self.handle_reload_weights()
+    def on_rules_changed(self) -> None:
+        """The weights or the whitelist were saved: score the scan again."""
+        self.scorer = RiskScorer(weights_path=WEIGHTS_PATH)
+        self.statusBar().showMessage("✓ Rules saved; scores worked out again.", 4000)
+        self.load_dash_data()
 
-    def handle_save_api_key(self, slug: str) -> None:
-        inp = self.key_inputs.get(slug)
-        if not inp:
-            return
-
-        key = inp.text().strip()
-        if not key:
-            QMessageBox.warning(self, "Invalid Key", f"Please enter a valid key for {slug}.")
-            return
-
-        ok = set_api_key(slug, key)
-        if ok:
-            inp.clear()
-            self.statusBar().showMessage(f"✓ Saved {slug} API key to OS Keyring.", 4000)
-            self.load_config_data()
-        else:
-            QMessageBox.critical(self, "Keyring Error", f"Failed to store {slug} key in OS Keyring.")
-
-    def handle_save_whitelist(self) -> None:
-        text = self.whitelist_editor.toPlainText()
-        try:
-            yaml.safe_load(text)
-            with open(_WHITELIST_PATH, "w", encoding="utf-8") as fh:
-                fh.write(text)
-            self.statusBar().showMessage("✓ Saved data/whitelist.yaml successfully.", 4000)
-        except Exception as exc:  # noqa: BLE001
-            QMessageBox.critical(self, "YAML Syntax Error", f"Cannot save invalid YAML:\n{exc}")
-
-    def handle_reload_whitelist(self) -> None:
-        if _WHITELIST_PATH.is_file():
-            with open(_WHITELIST_PATH, encoding="utf-8") as fh:
-                self.whitelist_editor.setPlainText(fh.read())
-
-    def handle_save_weights(self) -> None:
-        text = self.weights_editor.toPlainText()
-        try:
-            yaml.safe_load(text)
-            with open(_WEIGHTS_PATH, "w", encoding="utf-8") as fh:
-                fh.write(text)
-            self.scorer = RiskScorer(weights_path=_WEIGHTS_PATH)
-            self.statusBar().showMessage("✓ Saved scoring weights and re-initialized RiskScorer.", 4000)
-            self.load_dash_data()
-        except Exception as exc:  # noqa: BLE001
-            QMessageBox.critical(self, "YAML Syntax Error", f"Cannot save invalid YAML:\n{exc}")
-
-    def handle_reload_weights(self) -> None:
-        if _WEIGHTS_PATH.is_file():
-            with open(_WEIGHTS_PATH, encoding="utf-8") as fh:
-                self.weights_editor.setPlainText(fh.read())
+    def on_theme_changed(self, _name: str) -> None:
+        """Redraw what is drawn with colours of its own (tables, graph, header report)."""
+        self.select_nav_button(self.stacked_widget.currentIndex())
+        self.load_dash_data()
+        self.load_intel_data()
+        self.header_page.redraw()
 
     # =========================================================================
     # GLOBAL REFRESH & PROGRESS HELPERS

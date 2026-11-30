@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from PyQt6.QtCore import Qt
-from PyQt6.QtGui import QAction, QColor, QCursor
+from PyQt6.QtGui import QAction, QCursor
 from PyQt6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -38,6 +38,8 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from app.theme import color as theme_color
+from app.theme import translate as theme_translate
 from core.header_analysis import HeaderReport, Hop, analyze_mail, human_delay
 from core.scan_csv import data_dir, list_saved, load_scan, stamp_label
 
@@ -159,6 +161,7 @@ class HeaderAnalysisPage(QWidget):
         self._cache: tuple[tuple[str, float], ScanSession] | None = None
         self.mails: list[dict[str, Any]] = []
         self.report: HeaderReport | None = None
+        self._report_mail: dict[str, Any] | None = None
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(28, 20, 28, 20)
@@ -239,7 +242,7 @@ class HeaderAnalysisPage(QWidget):
         self.view.setOpenExternalLinks(False)
         self.view.setStyleSheet("QTextBrowser { background: #15181e; border: none; color: #e2e8f0;"
                                 " font-family: 'Segoe UI'; font-size: 10pt; }")
-        self.view.setHtml(f"<p style='color:#64748b;font-size:11pt'>{HINT}</p>")
+        self.view.setHtml(theme_translate(f"<p style='color:#64748b;font-size:11pt'>{HINT}</p>"))
         rl.addWidget(self.view)
         split.addWidget(report_box)
         split.setSizes([210, 640])
@@ -344,7 +347,7 @@ class HeaderAnalysisPage(QWidget):
                     item.setData(Qt.ItemDataRole.DisplayRole, int(text or 0))
                 if c in (5, 6, 7):
                     col = {"pass": "#10b981", "fail": "#f43f5e", "softfail": "#f59e0b"}.get(text, "#64748b")
-                    item.setForeground(QColor(col))
+                    item.setForeground(theme_color(col))
                 if c == 0:
                     item.setData(Qt.ItemDataRole.UserRole, int(m.get("id", 0)))
                 self.table.setItem(r, c, item)
@@ -383,10 +386,11 @@ class HeaderAnalysisPage(QWidget):
 
     def analyse(self, mail: dict[str, Any]) -> None:
         self.report = analyze_mail(mail)
+        self._report_mail = mail
         h = _json(mail.get("headers_json"), {})
         subject = str(h.get("subject") or mail.get("subject") or "(no subject)")
         self.report_title.setText(f"HEADER ANALYSIS  -  {subject[:90]}")
-        self.view.setHtml(report_html(self.report, f"File: {mail.get('filename', '')}"))
+        self.view.setHtml(theme_translate(report_html(self.report, f"File: {mail.get('filename', '')}")))
         self.copy_btn.setEnabled(bool(self.report.other_headers_all))
 
     def copy_selected_headers(self) -> None:
@@ -397,8 +401,18 @@ class HeaderAnalysisPage(QWidget):
         if self.report is not None:
             QApplication.clipboard().setText(self.report.raw_text())
 
+    def redraw(self) -> None:
+        """Draw the table and the report again (after a switch between dark and light mode)."""
+        mail = self._report_mail if self.report is not None else None
+        self.load_mails()
+        if mail is not None:
+            self.analyse(mail)
+        else:
+            self._clear_report()
+
     def _clear_report(self) -> None:
         self.report = None
+        self._report_mail = None
         self.copy_btn.setEnabled(False)
         self.report_title.setText("HEADER ANALYSIS")
-        self.view.setHtml(f"<p style='color:#64748b;font-size:11pt'>{HINT}</p>")
+        self.view.setHtml(theme_translate(f"<p style='color:#64748b;font-size:11pt'>{HINT}</p>"))

@@ -68,9 +68,15 @@ class SavedScan:
 
 
 def data_dir() -> Path:
-    """The central folder (``MAILINTEL_DATA_DIR`` or ``<project>/scan_data``)."""
+    """The central folder: ``MAILINTEL_DATA_DIR``, else the folder chosen on the Config page,
+    else ``<project>/scan_data``."""
     override = os.environ.get("MAILINTEL_DATA_DIR", "").strip()
-    return Path(override) if override else _PROJECT_ROOT / "scan_data"
+    if override:
+        return Path(override)
+    from core import settings
+
+    chosen = settings.get("data_dir")
+    return Path(chosen) if chosen else _PROJECT_ROOT / "scan_data"
 
 
 def _cell(value: Any) -> str:

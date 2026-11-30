@@ -141,7 +141,10 @@ python main.py
 - **Dash View**: KPI cards for the current scan, the IOC table with IOC risk and mail risk (HIGH / LOW), and the full mail an indicator came from. **Clean All** clears the screen (the saved CSV files stay).
 - **Graph View**: pick a saved **Mail file** and **IOC file** (each list shows every saved file, newest first, and ends with **Browse...** to open a file from anywhere; the IOC file with the same time stamp as the mail file is chosen for you). Then Sending IP / domain → recipients with mail counts, or **Campaigns → what they share**: which mails belong together and why, with a short written summary in the side panel.
 - **Intel View (IP Intelligence)**: every IP of the current scan or of any saved IOC file, with where it was found (sending server / relay / body) and in how many mails. **Real?** tells public internet addresses from private, reserved and documentation ranges, and after a lookup flags Tor exits, VPNs / proxies and cloud hosting. **Analyse** looks the real IPs up at the ticked services: location and network (ipwho.is without a key, IPinfo with a token), open ports / tags / CVEs (Shodan InternetDB, no key), and with API keys AbuseIPDB, VirusTotal and AlienVault OTX. Private and reserved IPs are never sent anywhere. The other tabs show the services' status and the observed MITRE ATT&CK techniques.
-- **Config View**: Secure API key management (`keyring`), whitelist configuration, and score factor tuning.
+- **Config View**: three tabs.
+  - *API keys*: one card per service (VirusTotal, AbuseIPDB, AlienVault OTX, abuse.ch, IPinfo) with what it gives, the free plan, step-by-step how to get the key and links to the sign-up and key pages; Save, Test and Remove per key. Keys are kept in the OS keyring only. The keyless services (ipwho.is, Shodan InternetDB, RDAP) can be tested too.
+  - *Settings*: dark or light mode (applied at once), read subfolders, size limit for mail files, save scans as CSV, folder for saved scans, and how long to wait for an online service. Saved in `~/.mailintel/settings.json`.
+  - *Detection rules*: the whitelist and the risk-score weights (YAML), checked before saving.
 
 ---
 

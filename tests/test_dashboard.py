@@ -184,8 +184,9 @@ def test_intel_page_counts_lookups_of_this_scan(window):
 def test_config_page_yaml(qapp):
     window = DashboardWindow()
     window.select_nav_button(PAGE_CONFIG)
-    assert len(window.whitelist_editor.toPlainText()) > 0
-    assert len(window.weights_editor.toPlainText()) > 0
+    page = window.config_page
+    assert len(page.whitelist_editor.toPlainText()) > 0
+    assert len(page.weights_editor.toPlainText()) > 0
 
 
 def test_graph_page_network_view_and_drawer(window):

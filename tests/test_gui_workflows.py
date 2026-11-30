@@ -128,8 +128,8 @@ def test_gui_pages_no_hardcoded_mock_text(qapp, qtbot):
 
     # Config page
     window.select_nav_button(PAGE_CONFIG)
-    assert len(window.whitelist_editor.toPlainText()) > 0
-    assert len(window.weights_editor.toPlainText()) > 0
+    assert len(window.config_page.whitelist_editor.toPlainText()) > 0
+    assert len(window.config_page.weights_editor.toPlainText()) > 0
 
 
 def test_gui_config_test_api_key_invalid_behavior(qapp, qtbot):
