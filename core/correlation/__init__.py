@@ -1,17 +1,10 @@
 """
 core/correlation
-Campaign clustering and threat entity relationship graph builder.
+Campaign clustering, mail flows and the campaign map.
 """
 from __future__ import annotations
 
 from .campaign_clustering import CampaignClusterer
-from .graph_builder import ENTITY_COLORS, ThreatGraphBuilder
-from .models import Campaign, NodeDetails
+from .models import Campaign
 
-__all__ = [
-    "Campaign",
-    "CampaignClusterer",
-    "ENTITY_COLORS",
-    "NodeDetails",
-    "ThreatGraphBuilder",
-]
+__all__ = ["Campaign", "CampaignClusterer"]

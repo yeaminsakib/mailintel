@@ -77,17 +77,12 @@ class TestRateLimiter:
         assert rl.acquire(timeout=0.1)  # consumes the one token
         assert not rl.acquire(timeout=0.1)  # bucket empty
 
-    def test_try_acquire_nonblocking(self) -> None:
-        rl = RateLimiter(max_tokens=1, refill_seconds=60.0)
-        assert rl.try_acquire()
-        assert not rl.try_acquire()
-
     def test_tokens_refill(self) -> None:
         rl = RateLimiter(max_tokens=1, refill_seconds=0.2)
-        assert rl.try_acquire()
-        assert not rl.try_acquire()
+        assert rl.acquire(timeout=0.01)
+        assert not rl.acquire(timeout=0.01)
         time.sleep(0.3)
-        assert rl.try_acquire()
+        assert rl.acquire(timeout=0.01)
 
 
 # ---------------------------------------------------------------------------
@@ -632,7 +627,6 @@ class TestEnrichmentManager:
             manager.enrich_ioc(1, "ipv4", "1.2.3.4")
             manager.enrich_ioc(1, "ipv4", "1.2.3.4")
         assert len(responses.calls) == 2
-        assert manager.enrich_all_iocs() == {}
 
     def test_manager_skips_unsupported_types(self, session: ScanSession) -> None:
         """Manager should skip providers that don't support the IOC type."""
@@ -642,15 +636,9 @@ class TestEnrichmentManager:
             # AbuseIPDB only supports ipv4/ipv6, should return empty
             assert len(results) == 0
 
-    def test_manager_test_provider(self) -> None:
-        with patch("core.enrichment.manager.get_api_key", return_value=None):
-            manager = EnrichmentManager(providers=["rdap"])
-            assert "rdap" in manager.get_enabled_providers()
 
-    def test_manager_unknown_provider(self) -> None:
-        ok, msg = EnrichmentManager(providers=[]).test_provider("nonexistent")
-        assert not ok
-        assert "not configured" in msg
+
+
 
 
 # ---------------------------------------------------------------------------

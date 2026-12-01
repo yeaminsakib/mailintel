@@ -12,18 +12,23 @@ import pytest
 from PyQt6.QtWebEngineWidgets import QWebEngineView
 
 from app.graph_view import GraphPage
-from core.correlation.graph_builder import ThreatGraphBuilder
+from core.correlation.campaign_clustering import CampaignClusterer
+from core.correlation.campaign_map import MAIL_PREFIX, build_campaign_map, build_campaign_views
 
 PAYLOAD = "<img src=x onerror=\"document.title='PWNED'\">"
 
 
+MAIL_NODE = f"{MAIL_PREFIX}1"
+
+
 @pytest.fixture(scope="module")
 def graph_html() -> str:
-    builder = ThreatGraphBuilder()
-    builder.build_graph(
-        [{"id": 1, "subject": PAYLOAD, "from_addr": f"\"{PAYLOAD}\" <a@evil.com>", "filename": "x.eml"}], {}
-    )
-    return builder.generate_html()
+    """A campaign map whose mails carry an HTML payload in subject and sender name."""
+    mails = [{"id": i, "subject": PAYLOAD, "from_addr": f"\"{PAYLOAD}\" <a@evil.com>", "filename": f"{i}.eml",
+              "headers_json": "{}", "received_json": "[]"} for i in (1, 2)]
+    iocs = {i: [{"type": "email", "value": "a@evil.com", "context": "header_from"}] for i in (1, 2)}
+    views = build_campaign_views(CampaignClusterer().cluster_emails(mails, iocs), mails, iocs)
+    return build_campaign_map(views, views[0].campaign.campaign_id).to_html()
 
 
 @pytest.fixture
@@ -52,7 +57,7 @@ def test_payload_is_not_present_unescaped_in_generated_html(graph_html: str) -> 
 
 def test_tooltip_shows_payload_as_text_and_does_not_run_it(qtbot, loaded_page) -> None:
     _view, page = loaded_page
-    inner = _js(qtbot, page, "(function(){var t = network.body.nodes['email_1'].options.title;"
+    inner = _js(qtbot, page, "(function(){var t = network.body.nodes['" + MAIL_NODE + "'].options.title;"
                              " return t && t.innerHTML ? t.innerHTML : 'none';})()")
     assert "&lt;img" in inner
     assert "<img" not in inner
@@ -63,8 +68,8 @@ def test_tooltip_shows_payload_as_text_and_does_not_run_it(qtbot, loaded_page) -
 def test_node_selection_reaches_qt_as_a_signal(qtbot, loaded_page) -> None:
     _view, page = loaded_page
     with qtbot.waitSignal(page.nodeSelected, timeout=10_000) as blocker:
-        page.runJavaScript("network.body.emitter.emit('selectNode', {nodes:['email_1']});")
-    assert blocker.args == ["email_1"]
+        page.runJavaScript("network.body.emitter.emit('selectNode', {nodes:['" + MAIL_NODE + "']});")
+    assert blocker.args == [MAIL_NODE]
 
 
 def test_deselect_reaches_qt_as_a_signal(qtbot, loaded_page) -> None:

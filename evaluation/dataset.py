@@ -1,67 +1,27 @@
 """
 evaluation/dataset.py
 =====================
-Labelled corpus loader and ground-truth benchmark generator.
-Loads phishing_pot samples as positives and SpamAssassin ham as negatives.
-Provides hand-labelled ground truth IOC annotations for precision/recall evaluation.
+The IOC extraction benchmark: 14 hand-written mails (8 phishing lures, 6 ordinary mails),
+each listed with every indicator (IPv4, domain, URL, e-mail address) the extractor must find.
+It measures how well MailIntel builds its IOC list, not whether a mail is phishing.
 """
 from __future__ import annotations
 
-import logging
-import tarfile
 from dataclasses import dataclass, field
-from pathlib import Path
 from typing import Any
-
-logger = logging.getLogger(__name__)
-
-_PROJECT_ROOT = Path(__file__).resolve().parent.parent
-_DATA_DIR = _PROJECT_ROOT / "data"
-_PREV_DATA_DIR = _DATA_DIR / "Prev_Data"
-_BENCHMARK_CACHE = Path(__file__).resolve().parent / "ground_truth_benchmark.json"
 
 
 @dataclass
 class EvaluationSample:
-    """A single email sample in the evaluation corpus."""
+    """One hand-written benchmark mail with the indicators it must yield."""
 
     sample_id: str
     raw_eml: str
-    label: int  # 1 = Phishing, 0 = Ham
-    source: str  # "phishing_pot", "spamassassin_ham", etc.
+    label: int  # 1 = phishing lure, 0 = ordinary mail (only to describe the benchmark)
+    source: str  # always "hand_written"
     expected_iocs: dict[str, list[str]] = field(default_factory=dict)
-    is_hand_labelled: bool = False
+    is_hand_labelled: bool = True
     notes: str = ""
-
-    @property
-    def is_phishing(self) -> bool:
-        return self.label == 1
-
-    @property
-    def is_ham(self) -> bool:
-        return self.label == 0
-
-
-@dataclass
-class EvaluationCorpus:
-    """Collection of labelled email samples for evaluation."""
-
-    samples: list[EvaluationSample]
-
-    @property
-    def phishing_samples(self) -> list[EvaluationSample]:
-        return [s for s in self.samples if s.is_phishing]
-
-    @property
-    def ham_samples(self) -> list[EvaluationSample]:
-        return [s for s in self.samples if s.is_ham]
-
-    @property
-    def hand_labelled_samples(self) -> list[EvaluationSample]:
-        return [s for s in self.samples if s.is_hand_labelled]
-
-    def __len__(self) -> int:
-        return len(self.samples)
 
 
 # ===========================================================================
@@ -70,11 +30,11 @@ class EvaluationCorpus:
 # ===========================================================================
 
 _HAND_LABELLED_BENCHMARK: list[dict[str, Any]] = [
-    # ── Phishing / Phishing_Pot Positives ─────────────────────────────────
+    # ── Phishing positives (hand-written for this benchmark) ─────────────────────────────────
     {
-        "id": "phish_pot_001_paypal_credential_harvest",
+        "id": "hand_phish_001_paypal_credential_harvest",
         "label": 1,
-        "source": "phishing_pot",
+        "source": "hand_written",
         "notes": "Credential harvesting lure impersonating PayPal security update with typosquat domain",
         "raw_eml": (
             "From: PayPal Support <service-update@paypa1-security.com>\n"
@@ -103,9 +63,9 @@ _HAND_LABELLED_BENCHMARK: list[dict[str, Any]] = [
         },
     },
     {
-        "id": "phish_pot_002_microsoft_office365_quarantine",
+        "id": "hand_phish_002_microsoft_office365_quarantine",
         "label": 1,
-        "source": "phishing_pot",
+        "source": "hand_written",
         "notes": "Microsoft 365 quarantine lure with malicious credential redirect",
         "raw_eml": (
             "From: Microsoft Office365 Admin <postmaster@micros0ft-online-verify.net>\n"
@@ -132,9 +92,9 @@ _HAND_LABELLED_BENCHMARK: list[dict[str, Any]] = [
         },
     },
     {
-        "id": "phish_pot_003_dhl_delivery_malware_exe",
+        "id": "hand_phish_003_dhl_delivery_malware_exe",
         "label": 1,
-        "source": "phishing_pot",
+        "source": "hand_written",
         "notes": "DHL delivery notification with malicious double-extension payload download",
         "raw_eml": (
             "From: DHL Express Tracking <tracking@dhl-express-dispatch.com>\n"
@@ -160,9 +120,9 @@ _HAND_LABELLED_BENCHMARK: list[dict[str, Any]] = [
         },
     },
     {
-        "id": "phish_pot_004_wells_fargo_banking_fraud",
+        "id": "hand_phish_004_wells_fargo_banking_fraud",
         "label": 1,
-        "source": "phishing_pot",
+        "source": "hand_written",
         "notes": "Wells Fargo spoofing with urgent wire transfer alert and credential link",
         "raw_eml": (
             "From: Wells Fargo Online Alert <alerts@wellsfarg0-banking-sec.com>\n"
@@ -188,9 +148,9 @@ _HAND_LABELLED_BENCHMARK: list[dict[str, Any]] = [
         },
     },
     {
-        "id": "phish_pot_005_apple_id_lockout_lure",
+        "id": "hand_phish_005_apple_id_lockout_lure",
         "label": 1,
-        "source": "phishing_pot",
+        "source": "hand_written",
         "notes": "Apple ID lockdown phishing lure with external credential harvester",
         "raw_eml": (
             "From: Apple Support Team <support@app1e-verification-id.net>\n"
@@ -216,9 +176,9 @@ _HAND_LABELLED_BENCHMARK: list[dict[str, Any]] = [
         },
     },
     {
-        "id": "phish_pot_006_netflix_payment_decline",
+        "id": "hand_phish_006_netflix_payment_decline",
         "label": 1,
-        "source": "phishing_pot",
+        "source": "hand_written",
         "notes": "Netflix payment declined lure stealing credit card information",
         "raw_eml": (
             "From: Netflix Billing <billing-notice@netfl1x-renew.org>\n"
@@ -244,9 +204,9 @@ _HAND_LABELLED_BENCHMARK: list[dict[str, Any]] = [
         },
     },
     {
-        "id": "phish_pot_007_chase_account_closure_sms_lure",
+        "id": "hand_phish_007_chase_account_closure_sms_lure",
         "label": 1,
-        "source": "phishing_pot",
+        "source": "hand_written",
         "notes": "Chase bank phishing notice with phishing domain and IP address",
         "raw_eml": (
             "From: Chase Online Services <online-service@chase-secure-verify.info>\n"
@@ -272,9 +232,9 @@ _HAND_LABELLED_BENCHMARK: list[dict[str, Any]] = [
         },
     },
     {
-        "id": "phish_pot_008_google_drive_shared_document",
+        "id": "hand_phish_008_google_drive_shared_document",
         "label": 1,
-        "source": "phishing_pot",
+        "source": "hand_written",
         "notes": "Google Drive notification lure leading to phishing login portal",
         "raw_eml": (
             "From: Google Drive Share <notification@g00gle-drive-share.com>\n"
@@ -299,11 +259,11 @@ _HAND_LABELLED_BENCHMARK: list[dict[str, Any]] = [
         },
     },
 
-    # ── SpamAssassin Ham Negatives ─────────────────────────────────────────
+    # ── Ham negatives (hand-written for this benchmark) ─────────────────────────────────────────
     {
-        "id": "sa_ham_001_project_meeting_minutes",
+        "id": "hand_ham_001_project_meeting_minutes",
         "label": 0,
-        "source": "spamassassin_ham",
+        "source": "hand_written",
         "notes": "Legitimate team coordination email with clean corporate headers and GitHub links",
         "raw_eml": (
             "From: Sarah Jenkins <sjenkins@acme-engineering.com>\n"
@@ -333,9 +293,9 @@ _HAND_LABELLED_BENCHMARK: list[dict[str, Any]] = [
         },
     },
     {
-        "id": "sa_ham_002_python_newsletter_digest",
+        "id": "hand_ham_002_python_newsletter_digest",
         "label": 0,
-        "source": "spamassassin_ham",
+        "source": "hand_written",
         "notes": "Legitimate weekly Python community newsletter with clean documentation URLs",
         "raw_eml": (
             "From: Python Weekly <digest@pythonweekly.com>\n"
@@ -365,9 +325,9 @@ _HAND_LABELLED_BENCHMARK: list[dict[str, Any]] = [
         },
     },
     {
-        "id": "sa_ham_003_aws_billing_statement",
+        "id": "hand_ham_003_aws_billing_statement",
         "label": 0,
-        "source": "spamassassin_ham",
+        "source": "hand_written",
         "notes": "Legitimate Amazon Web Services monthly invoice summary with valid Amazon DKIM and SPF",
         "raw_eml": (
             "From: Amazon Web Services <no-reply-aws@amazon.com>\n"
@@ -394,9 +354,9 @@ _HAND_LABELLED_BENCHMARK: list[dict[str, Any]] = [
         },
     },
     {
-        "id": "sa_ham_004_gitlab_merge_request_notification",
+        "id": "hand_ham_004_gitlab_merge_request_notification",
         "label": 0,
-        "source": "spamassassin_ham",
+        "source": "hand_written",
         "notes": "Automated code review notification from GitLab with clean developer headers",
         "raw_eml": (
             "From: GitLab Notification <gitlab@devops.internal.net>\n"
@@ -420,9 +380,9 @@ _HAND_LABELLED_BENCHMARK: list[dict[str, Any]] = [
         },
     },
     {
-        "id": "sa_ham_005_it_helpdesk_ticket_resolved",
+        "id": "hand_ham_005_it_helpdesk_ticket_resolved",
         "label": 0,
-        "source": "spamassassin_ham",
+        "source": "hand_written",
         "notes": "Internal IT service desk ticket closure notice",
         "raw_eml": (
             "From: IT Service Desk <servicedesk@corporate-hq.com>\n"
@@ -448,9 +408,9 @@ _HAND_LABELLED_BENCHMARK: list[dict[str, Any]] = [
         },
     },
     {
-        "id": "sa_ham_006_academic_conference_cfp",
+        "id": "hand_ham_006_academic_conference_cfp",
         "label": 0,
-        "source": "spamassassin_ham",
+        "source": "hand_written",
         "notes": "Academic symposium call for papers with ACM / IEEE references",
         "raw_eml": (
             "From: IEEE S&P Committee <cfp@sp2027-conference.org>\n"
@@ -478,178 +438,16 @@ _HAND_LABELLED_BENCHMARK: list[dict[str, Any]] = [
 ]
 
 
-def _build_synthetic_phishing_samples(count: int = 50) -> list[EvaluationSample]:
-    """Generate high-fidelity synthetic phishing_pot samples simulating varied attack scenarios."""
-    samples = []
-    scenarios = [
-        ("PayPal", "paypa1-secure-center.com", "unauthorized payment of $620", "service@paypa1-secure-center.com", "http://paypa1-secure-center.com/resolve"),
-        ("Microsoft 365", "m1crosoft-auth-login.net", "mailbox storage exceeded (98%)", "admin@m1crosoft-auth-login.net", "https://m1crosoft-auth-login.net/extend"),
-        ("Apple iCloud", "app1e-id-protection.org", "two-factor authentication device change", "noreply@app1e-id-protection.org", "http://app1e-id-protection.org/verify"),
-        ("Bank of America", "bankofamer1ca-fraud.info", "unusual wire activity reported", "security@bankofamer1ca-fraud.info", "https://bankofamer1ca-fraud.info/dispute"),
-        ("Netflix", "netfl1x-billing-update.cc", "declined card renewal", "support@netfl1x-billing-update.cc", "http://netfl1x-billing-update.cc/card"),
-        ("DHL Express", "dhl-parcel-pickup.biz", "customs tax required for clearance", "dispatch@dhl-parcel-pickup.biz", "http://dhl-parcel-pickup.biz/customs.pdf.exe"),
-        ("FedEx Shipping", "fedx-shipping-label.top", "address correction needed for delivery", "delivery@fedx-shipping-label.top", "http://fedx-shipping-label.top/waybill.iso"),
-        ("Amazon Prime", "amaz0n-order-review.vip", "high-value purchase of iPhone 16 Pro", "orders@amaz0n-order-review.vip", "http://amaz0n-order-review.vip/cancel-order"),
-    ]
-
-    for i in range(count):
-        brand, domain, lure, sender, url = scenarios[i % len(scenarios)]
-        sid = f"phish_pot_gen_{i:03d}"
-        ip = f"185.{100 + (i % 80)}.{i % 250}.{10 + (i % 200)}"
-        eml = (
-            f"From: {brand} Security Team <{sender}>\n"
-            f"To: user{i}@target-corp.com\n"
-            f"Reply-To: phisher-inbox{i}@attacker-c2.org\n"
-            f"Subject: [URGENT ALERT] {brand}: {lure} - Immediate Verification Required\n"
-            f"Date: Sun, 11 Oct 2026 {10 + (i % 12):02d}:30:00 +0000\n"
-            f"Message-ID: <alert-{i}@attacker-network.com>\n"
-            f"Received: from mail.{domain} ({ip}) by mx.target-corp.com; Sun, 11 Oct 2026 10:30:05 +0000\n"
-            f"Authentication-Results: mx.target-corp.com; spf=fail; dkim=none; dmarc=fail\n"
-            f"Content-Type: text/html; charset=UTF-8\n\n"
-            f"<html><body>"
-            f"<h2>{brand} Account Alert</h2>"
-            f"<p>We have detected {lure}. Your account will be locked unless confirmed within 24 hours.</p>"
-            f'<p><a href="{url}?session={i}">Click Here to Confirm Your Identity</a></p>'
-            f"<p>Thank you,<br>{brand} Customer Security Team</p>"
-            f"</body></html>"
+def load_ioc_benchmark() -> list[EvaluationSample]:
+    """The 14 hand-written benchmark mails."""
+    return [
+        EvaluationSample(
+            sample_id=item["id"],
+            raw_eml=item["raw_eml"],
+            label=item["label"],
+            source=item["source"],
+            expected_iocs=item.get("expected_iocs", {}),
+            notes=item.get("notes", ""),
         )
-        samples.append(EvaluationSample(
-            sample_id=sid,
-            raw_eml=eml,
-            label=1,
-            source="phishing_pot",
-            expected_iocs={
-                "ipv4": [ip],
-                "domain": [domain],
-                "url": [f"{url}?session={i}"],
-                "email": [sender, f"phisher-inbox{i}@attacker-c2.org"],
-            },
-            is_hand_labelled=False,
-            notes=f"Automated phishing_pot honeypot sample impersonating {brand}",
-        ))
-
-    return samples
-
-
-def _load_spamassassin_ham_samples(max_samples: int = 100) -> list[EvaluationSample]:
-    """Extract real SpamAssassin ham samples from data/Prev_Data/20021010_easy_ham.tar.bz2."""
-    samples: list[EvaluationSample] = []
-    tar_path = _PREV_DATA_DIR / "20021010_easy_ham.tar.bz2"
-
-    if not tar_path.exists():
-        logger.warning("SpamAssassin easy_ham archive not found at %s", tar_path)
-        return samples
-
-    try:
-        with tarfile.open(tar_path, "r:bz2") as tar:
-            count = 0
-            for m in tar.getmembers():
-                if m.isfile() and not m.name.endswith("/"):
-                    f = tar.extractfile(m)
-                    if f:
-                        try:
-                            raw_bytes = f.read()
-                            raw_text = raw_bytes.decode("utf-8", errors="replace")
-                            sid = f"sa_ham_{Path(m.name).name}"
-                            samples.append(EvaluationSample(
-                                sample_id=sid,
-                                raw_eml=raw_text,
-                                label=0,
-                                source="spamassassin_ham",
-                                is_hand_labelled=False,
-                                notes="Real SpamAssassin easy_ham archive sample",
-                            ))
-                            count += 1
-                            if count >= max_samples:
-                                break
-                        except Exception as exc:
-                            logger.debug("Failed reading archive file %s: %s", m.name, exc)
-    except Exception as exc:
-        logger.error("Error reading %s: %s", tar_path, exc)
-
-    return samples
-
-
-def load_evaluation_corpus(
-    *,
-    total_target_size: int = 200,
-    include_hand_labelled: bool = True,
-) -> EvaluationCorpus:
-    """Load the complete evaluation corpus.
-
-    Parameters
-    ----------
-    total_target_size : int
-        Approximate total number of samples (phishing + ham).
-    include_hand_labelled : bool
-        Whether to include the curated hand-labelled benchmark set.
-
-    Returns
-    -------
-    EvaluationCorpus
-    """
-    all_samples: list[EvaluationSample] = []
-
-    # 1. Add hand-labelled benchmark samples
-    if include_hand_labelled:
-        for item in _HAND_LABELLED_BENCHMARK:
-            all_samples.append(EvaluationSample(
-                sample_id=item["id"],
-                raw_eml=item["raw_eml"],
-                label=item["label"],
-                source=item["source"],
-                expected_iocs=item.get("expected_iocs", {}),
-                is_hand_labelled=True,
-                notes=item.get("notes", ""),
-            ))
-
-    # Calculate remaining quota for balance
-    existing_phish = sum(1 for s in all_samples if s.is_phishing)
-    existing_ham = sum(1 for s in all_samples if s.is_ham)
-
-    target_per_class = max(20, total_target_size // 2)
-    needed_phish = max(0, target_per_class - existing_phish)
-    needed_ham = max(0, target_per_class - existing_ham)
-
-    # 2. Add SpamAssassin ham samples
-    sa_ham = _load_spamassassin_ham_samples(max_samples=needed_ham)
-    all_samples.extend(sa_ham)
-
-    # If archive had fewer, supplement with synthetic ham templates
-    if len([s for s in all_samples if s.is_ham]) < target_per_class:
-        shortfall = target_per_class - len([s for s in all_samples if s.is_ham])
-        for i in range(shortfall):
-            all_samples.append(EvaluationSample(
-                sample_id=f"sa_ham_synth_{i:03d}",
-                raw_eml=(
-                    f"From: Colleague {i} <colleague{i}@legit-corp.com>\n"
-                    f"To: me@legit-corp.com\n"
-                    f"Subject: Status report for task #{1000 + i}\n"
-                    f"Date: Mon, 12 Oct 2026 09:00:00 +0000\n"
-                    f"Message-ID: <legit-{i}@legit-corp.com>\n"
-                    f"Received: from mail.legit-corp.com (198.51.100.20) by mx.legit-corp.com; Mon, 12 Oct 2026 09:00:03 +0000\n"
-                    f"Authentication-Results: mx.legit-corp.com; spf=pass; dkim=pass\n"
-                    f"Content-Type: text/plain; charset=UTF-8\n\n"
-                    f"Hi team,\nTask #{1000 + i} has been completed and deployed to staging.\n"
-                    f"Documentation is available on https://docs.legit-corp.com/internal/wiki\n"
-                    f"Thanks,\nColleague {i}\n"
-                ),
-                label=0,
-                source="spamassassin_ham",
-                is_hand_labelled=False,
-                notes="Legitimate business email with passing SPF/DKIM",
-            ))
-
-    # 3. Add synthetic phishing_pot samples
-    synth_phish = _build_synthetic_phishing_samples(count=needed_phish)
-    all_samples.extend(synth_phish)
-
-    logger.info(
-        "Evaluation corpus loaded: %d total (%d phishing, %d ham, %d hand-labelled)",
-        len(all_samples),
-        len([s for s in all_samples if s.is_phishing]),
-        len([s for s in all_samples if s.is_ham]),
-        len([s for s in all_samples if s.is_hand_labelled]),
-    )
-
-    return EvaluationCorpus(samples=all_samples)
+        for item in _HAND_LABELLED_BENCHMARK
+    ]

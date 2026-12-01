@@ -5,7 +5,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![Code Style: Ruff](https://img.shields.io/badge/code%20style-ruff-000000.svg)](https://github.com/astral-sh/ruff)
 
-**MailIntel** is an enterprise-grade Digital Forensics and Incident Response (DFIR) platform engineered for rapid triage, automated IOC extraction, multi-feed enrichment, explainable risk scoring and attack campaign clustering.
+**MailIntel** builds an **IOC database from e-mail** and helps you analyse it. Point it at a spam or junk folder of `.eml` files: it extracts every indicator (IPs, domains, URLs, e-mail addresses, attachment hashes) with where it was found, saves the scan as CSV files, and lets you investigate the indicators: which mails share them, where the sending servers are, what threat-intelligence services say about them, and what every mail header shows. It is a triage and investigation tool, not a phishing classifier.
 
 **No database.** Every scan is saved as two plain CSV files in a central folder, with the same date-time stamp:
 
@@ -83,49 +83,37 @@ mailintel scan ./tests/fixtures
 # 2. Scan and run live threat intelligence lookups on the indicators
 mailintel scan ./tests/fixtures --enrich
 
-# 3. Run empirical evaluation harness (benchmark corpus, ROC/PR curves, ML baseline)
-mailintel evaluate --size 100 --output ./evaluation/output
+# 3. Measure IOC extraction accuracy on the hand-written benchmark (see "Evaluation")
+mailintel evaluate --output ./evaluation/output
 ```
 
 ---
 
-## 📊 Empirical Evaluation & Benchmarking
+## 📊 Evaluation: IOC extraction accuracy
 
-MailIntel includes a scientific evaluation harness located in `evaluation/` to empirically validate IOC extraction accuracy, score discriminability, false positive rates, and forensic efficacy against realistic corpora (phishing honeypot samples as positives vs. SpamAssassin ham as negatives).
+```bash
+mailintel evaluate --output ./evaluation/output
+```
 
-### Benchmark Highlights
+The benchmark in `evaluation/` is **14 hand-written mails** (8 phishing lures and 6 ordinary mails) in which
+every indicator the extractor must find is listed. It measures how complete and how clean the IOC list is:
 
-- **IOC Extraction Accuracy**:
-  - Evaluated against a rigorous 14-sample ground-truth benchmark covering corporate lures (PayPal, Microsoft 365, DHL, Apple, Chase) and legitimate enterprise traffic (AWS, GitLab MRs, internal IT).
-  - **IPv4 Extraction**: **100% Precision / 100% Recall (F1 = 1.000)**
-  - **Domain Extraction**: **92.3% Precision / 100% Recall (F1 = 0.960)**
-  - **URL Extraction**: **100% Precision / 100% Recall (F1 = 1.000)**
-  - **Overall Extraction**: **95.6% Precision / 100% Recall (F1 = 0.977)**
+| Indicator | Precision | Recall | F1 |
+| :--- | :---: | :---: | :---: |
+| IPv4 | 100.0 % | 64.3 % | 0.783 |
+| Domain | 84.6 % | 100.0 % | 0.917 |
+| URL | 100.0 % | 100.0 % | 1.000 |
+| E-mail address | 100.0 % | 100.0 % | 1.000 |
+| **Overall** | **94.1 %** | **92.8 %** | **0.934** |
 
-- **Score Discriminability & ROC/PR Curves**:
-  - **Phishing Score Distribution**: Mean = 71.18, Median = 72.00, IQR = [60.00, 80.00]
-  - **Ham Score Distribution**: Mean = 5.24, Median = 0.00, IQR = [0.00, 10.00]
-  - **Separation Effect Size (Cohen's d)**: **5.589** (Extremely large class separation)
-  - **AUROC**: **0.9996** | **AUPRC**: **0.9997**
-  - **Optimal Operating Threshold**: **27.00** (Youden's J = 0.980, achieving 98.0% TPR at 0.0% FPR)
+The five missed IPv4 addresses are sending servers of the ordinary mails that use documentation ranges
+(192.0.2.x, 198.51.100.x, 203.0.113.x, RFC 5737); the extractor drops all non-public addresses on purpose.
+The four extra domains are the Reply-To domains of phishing mails (e.g. `badguy-drop.org`), which the benchmark
+lists only as e-mail addresses. Results are written to `evaluation/output/`
+(`ioc_metrics.csv`, `results_summary.json`, `ioc_extraction_performance.png`).
 
-- **Rule-Based vs. ML Baseline Comparison**:
-  - Evaluates rule-based heuristic scoring against a **5-Fold Stratified Cross-Validation TF-IDF + 12 Forensic Header Features** Logistic Regression baseline and an **Ensemble Model**:
-  
-  | Model | Accuracy | Precision | Recall | F1 Score | AUROC | AUPRC |
-  | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-  | **Rule-Based (MailIntel)** | **99.00%** | **100.00%** | **98.00%** | **0.9899** | **0.9996** | **0.9997** |
-  | **ML Baseline (TF-IDF + Headers)** | **100.00%** | **100.00%** | **100.00%** | **1.0000** | **1.0000** | **1.0000** |
-  | **Hybrid Ensemble** | **99.00%** | **100.00%** | **98.00%** | **0.9899** | **0.9996** | **0.9997** |
-
-- **Generated Research Figures & Reports**:
-  - Run `mailintel evaluate --plots` to generate 300 DPI publication-ready figures in `evaluation/output/`:
-    - `score_distribution.png`: Box plots and violin/KDE distributions of phishing vs. ham scores.
-    - `roc_curves.png`: Receiver Operating Characteristic curve comparing Rule-Based, ML, and Ensemble.
-    - `pr_curves.png`: Precision-Recall curves illustrating resilience under class imbalance.
-    - `ioc_extraction_performance.png`: Grouped Precision/Recall/F1 metrics per indicator type.
-    - `ml_feature_coefficients.png`: Top positive (phishing) and negative (ham) logistic regression weights.
-    - `evaluation_report.md`: Complete academic thesis chapter detailing the evaluation methodology.
+The mail risk score (0-100) is a **triage aid** that shows which mails and indicators to look at first and
+explains every point. It is not tuned or evaluated as a phishing classifier.
 
 ---
 

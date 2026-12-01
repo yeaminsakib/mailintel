@@ -23,6 +23,7 @@ if sys.platform == "win32":
 
 import typer
 from rich.console import Console
+from rich.markup import escape
 from rich.panel import Panel
 from rich.progress import BarColumn, Progress, SpinnerColumn, TextColumn
 from rich.table import Table
@@ -32,6 +33,7 @@ from core.enrichment.manager import EnrichmentManager
 from core.ioc.defang import defang
 from core.scan import MAX_EML_BYTES, FileProblem, discover_eml_files, scan_folder
 from core.scan_csv import save_scan
+from core.scoring.mail_score import score_emails
 from core.scoring.risk_score import RiskScorer
 
 app = typer.Typer(
@@ -182,7 +184,9 @@ def scan(
     # 4. Campaign Clustering
     scorer = RiskScorer()
     clusterer = CampaignClusterer(risk_scorer=scorer)
-    campaigns = clusterer.cluster_emails(session.mails, session.iocs_by_mail())
+    # same as the Graph page: a campaign is as risky as its riskiest mail
+    mail_scores = {mid: s.score for mid, s in score_emails(scorer, session, session.mails).items()}
+    campaigns = clusterer.cluster_emails(session.mails, session.iocs_by_mail(), mail_scores)
     if clusterer.last_truncated:
         console.print(
             f"[yellow]Clustering covered the {clusterer.max_emails:,} most recent emails; "
@@ -212,25 +216,28 @@ def scan(
         sev_color = "red" if sev == "CRITICAL" else "yellow" if sev == "HIGH" else "green"
         table.add_row(
             itype.upper(),
-            defang(val),
+            escape(defang(val)),               # "[@]" and "[.]" must not be read as Rich markup
             f"{score_res.score:.1f}",
             f"[{sev_color}]{sev}[/{sev_color}]",
             f"{freq}x",
         )
     console.print(table)
-    console.print(f"[dim]Total Campaigns Clustered: {len(campaigns)}[/dim]")
+    groups = [c for c in campaigns if len(c.email_ids) > 1]
+    linked = sum(len(c.email_ids) for c in groups)
+    high = sum(1 for x in mail_scores.values() if x >= 50)
+    console.print(f"[dim]{len(groups)} campaigns ({linked} of {session.mail_count} mails linked, "
+                  f"{session.mail_count - linked} stand alone); {high} high-risk mails (score >= 50)[/dim]")
     console.print()
 
 
 @app.command()
 def evaluate(
-    size: int = typer.Option(100, "--size", "-s", help="Corpus sample size"),
-    output: Path = typer.Option(Path("evaluation/output"), "--output", "-o", help="Output directory for reports and plots"),
-    plots: bool = typer.Option(True, "--plots/--no-plots", help="Generate publication-grade Matplotlib plots"),
+    output: Path = typer.Option(Path("evaluation/output"), "--output", "-o", help="Folder for the result files"),
+    plots: bool = typer.Option(True, "--plots/--no-plots", help="Also draw the precision / recall chart"),
 ) -> None:
-    """Run empirical evaluation harness over labelled corpus (phishing_pot vs SpamAssassin ham)."""
+    """Measure IOC extraction (precision, recall, F1) on the hand-written benchmark of 14 mails."""
     from evaluation.run_evaluation import run_pipeline
-    run_pipeline(corpus_size=size, output_dir=output, generate_plots=plots)
+    run_pipeline(output_dir=output, generate_plots=plots)
 
 
 if __name__ == "__main__":

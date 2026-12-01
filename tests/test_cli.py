@@ -52,6 +52,8 @@ def test_cli_scan_sample_eml(tmp_path: Path, _scan_data_in_tmp: Path):
     assert "Scan Complete" in result.stdout and "1 emails read" in result.stdout
     assert "Top Correlated Threat Indicators" in result.stdout
     assert "evil-phishing[.]org" in result.stdout                       # defanged
+    assert "attacker[@]" in result.stdout                               # "[@]" not eaten as markup
+    assert "0 campaigns (0 of 1 mails linked, 1 stand alone)" in " ".join(result.stdout.split())
     assert "Saved:" in result.stdout
     assert len(list((_scan_data_in_tmp / "mail").glob("mails_*.csv"))) == 1
     assert len(list((_scan_data_in_tmp / "ioc").glob("iocs_*.csv"))) == 1

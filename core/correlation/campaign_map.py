@@ -31,8 +31,8 @@ from typing import Any
 from pyvis.network import Network
 
 from .flows import _READABLE_ZOOM, _VIS_OPTIONS
-from .graph_builder import finalize_vis_html
 from .models import Campaign
+from .vis_html import finalize_vis_html
 
 # Node id prefixes; the dashboard uses them to know what was clicked.
 CAMPAIGN_PREFIX = "cmap-camp:"

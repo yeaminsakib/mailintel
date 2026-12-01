@@ -58,15 +58,3 @@ class RateLimiter:
             if remaining <= 0:
                 return False
             time.sleep(min(0.1, remaining))
-
-    def try_acquire(self) -> bool:
-        """Non-blocking: attempt to consume one token.
-
-        Returns ``True`` if successful, ``False`` if the bucket is empty.
-        """
-        with self._lock:
-            self._refill()
-            if self._tokens >= 1.0:
-                self._tokens -= 1.0
-                return True
-            return False

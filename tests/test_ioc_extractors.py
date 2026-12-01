@@ -11,9 +11,6 @@ from core.ioc.defang import (
     defang_email,
     defang_ip,
     defang_url,
-    refang_email,
-    refang_ip,
-    refang_url,
 )
 from core.ioc.extractors import (
     extract_email_addresses,
@@ -146,9 +143,7 @@ class TestDefangIP:
     def test_ipv4(self) -> None:
         assert defang_ip("1.2.3.4") == "1[.]2[.]3[.]4"
 
-    def test_round_trip(self) -> None:
-        original = "185.220.101.5"
-        assert refang_ip(defang_ip(original)) == original
+
 
 
 class TestDefangURL:
@@ -163,9 +158,7 @@ class TestDefangURL:
         assert "hXXps[://]" in result
         assert "evil[.]com" in result
 
-    def test_round_trip(self) -> None:
-        original = "https://evil.example.com/login?id=1"
-        assert refang_url(defang_url(original)) == original
+
 
 
 class TestDefangEmail:
@@ -175,9 +168,7 @@ class TestDefangEmail:
         assert "[.]" in result
         assert "@" not in result.replace("[@]", "")
 
-    def test_round_trip(self) -> None:
-        original = "user@evil.example.com"
-        assert refang_email(defang_email(original)) == original
+
 
 
 class TestDefangAuto:

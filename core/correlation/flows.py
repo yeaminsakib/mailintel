@@ -29,7 +29,7 @@ from pyvis.network import Network
 
 from core.ioc.normalize import email_domain
 
-from .graph_builder import finalize_vis_html
+from .vis_html import finalize_vis_html
 
 MODES: tuple[str, ...] = ("ip", "domain")
 

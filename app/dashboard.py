@@ -704,7 +704,7 @@ class DashboardWindow(QMainWindow):
     def _clear_dash_to_empty_state(self) -> None:
         """Reset the Dash page to an empty state (nothing loaded)."""
         self.ioc_table.setRowCount(0)
-        self._scored_iocs_cache = []
+        self._scored_iocs_cache: list[dict[str, Any]] = []
         self.record_count_label.setText("No data - select an .eml folder to begin analysis")
         self.load_info_label.setText(NOTHING_LOADED_TEXT)
         self.load_info_label.setToolTip("")

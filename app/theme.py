@@ -546,7 +546,10 @@ def apply_theme(theme: str) -> None:
         _restyler = None
     for widget in app.allWidgets():
         dark = widget.property(_DARK)
-        if dark is not None and widget.styleSheet() == widget.property(_LIGHT):
+        if dark is None:                      # never restyled: nothing to undo
+            continue
+        current = widget.styleSheet()
+        if current == widget.property(_LIGHT) and current != dark:
             widget.setStyleSheet(dark)
         widget.setProperty(_LIGHT, None)
         widget.setProperty(_DARK, None)

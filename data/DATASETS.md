@@ -12,8 +12,7 @@ tests of volume and for the evaluation.
 | `email-dataset-README.md`, `email-dataset-LICENSE.txt` | The dataset's own README and licence (MIT-style, Jonathan Milligan, 2023). Keep them when citing the data. | Citation. |
 | `spam_box_small/` | 30 real spam mails (`spam_01.eml` … `spam_30.eml`, about 400 KB) taken from `Prev_Data/20050311_spam_2.tar.bz2`. Each has a `From:`, at least two `Received:` hops and a link, and no two share a subject, so the folder looks like a small spam box. For quick test scans: `mailintel scan data/spam_box_small`. | Manual testing. |
 | `spam_box_small/phishing/` | 20 real phishing mails from the public repository `rf-peixoto/phishing_pot` (about 430 KB). Their links may still be live: do not open them. Offline they all score LOW. | Manual testing. |
-| `spam_box_small/high_risk/` | 8 **synthetic** phishing mails (`test_high_01.eml` ... `08`), made for demonstrating HIGH risk: reserved domains and documentation IPs, failed SPF/DKIM/DMARC, mismatched Reply-To / Return-Path, spoofed display name, urgent subject, harmless text files with dangerous extensions. Never count them in evaluation results. | Demo. |
-| `Prev_Data/*.tar.bz2` | SpamAssassin public-corpus archives (about 12 MB in total). Unlike the Email Dataset these are complete RFC 822 messages **with full headers** (`Received`, authentication results), so they are the right source for evaluating header-based checks. | `evaluation/dataset.py` reads ham samples from `20021010_easy_ham.tar.bz2`. |
+| `Prev_Data/*.tar.bz2` | SpamAssassin public-corpus archives (about 12 MB in total). Unlike the Email Dataset these are complete RFC 822 messages **with full headers** (`Received`, authentication results), so they are the right source for evaluating header-based checks. | Not read by the tool or the IOC benchmark; kept for your own volume tests. |
 
 ## Using the Email Dataset (re-create the two folders in a few seconds)
 

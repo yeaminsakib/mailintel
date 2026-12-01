@@ -145,56 +145,6 @@ class EnrichmentManager:
 
         return results
 
-    def enrich_all_iocs(
-        self,
-        provider_names: list[str] | None = None,
-        limit: int | None = None,
-    ) -> dict[int, list[EnrichmentResult]]:
-        """Enrich every indicator of the session (none without a session).
-
-        Parameters
-        ----------
-        provider_names : list[str] or None
-            Restrict to specific providers.
-        limit : int or None
-            Maximum number of IOCs to enrich (for testing / quota management).
-
-        Returns
-        -------
-        dict[int, list[EnrichmentResult]]
-            Mapping of ioc_id → list of results.
-        """
-        all_iocs = self._session.find_iocs() if self._session is not None else []
-        if limit:
-            all_iocs = all_iocs[:limit]
-
-        results_map: dict[int, list[EnrichmentResult]] = {}
-        for ioc in all_iocs:
-            ioc_id = ioc["id"]
-            results = self.enrich_ioc(
-                ioc_id=ioc_id,
-                ioc_type=ioc["type"],
-                ioc_value=ioc["value"],
-                provider_names=provider_names,
-            )
-            results_map[ioc_id] = results
-
-        return results_map
-
-    def test_provider(self, provider_name: str) -> tuple[bool, str]:
-        """Test connectivity for a single provider.
-
-        Returns ``(True, message)`` on success or ``(False, message)`` on failure.
-        """
-        provider = self._providers.get(provider_name)
-        if provider is None:
-            return False, f"Provider '{provider_name}' is not configured"
-        return provider.test_connectivity()
-
-    def get_enabled_providers(self) -> list[str]:
-        """Return names of all initialized providers."""
-        return list(self._providers.keys())
-
     # ------------------------------------------------------------------
     # Internals
     # ------------------------------------------------------------------

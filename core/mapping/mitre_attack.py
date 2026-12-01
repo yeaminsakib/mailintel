@@ -128,14 +128,6 @@ class MitreMapper:
 
         return results
 
-    def lookup_single(self, tag: str) -> Technique | None:
-        """Look up a single behaviour tag.
-
-        Returns ``None`` if the tag is not mapped.
-        """
-        results = self.lookup([tag])
-        return results[0] if results else None
-
     def all_techniques(self) -> list[Technique]:
         """Return every technique in the mapping file."""
         return self.lookup(list(self._map.keys()))

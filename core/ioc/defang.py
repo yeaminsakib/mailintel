@@ -1,6 +1,6 @@
 """
 core/ioc/defang.py
-Defanging and refanging utilities for IOCs.
+Defanging utilities for IOCs.
 
 Defanging replaces characters to prevent accidental clicks or execution::
 
@@ -44,25 +44,6 @@ def defang_url(url: str) -> str:
 def defang_email(email: str) -> str:
     """Defang an email: ``user@example.com`` → ``user[@]example[.]com``."""
     return email.replace("@", "[@]").replace(".", "[.]")
-
-
-def refang_ip(text: str) -> str:
-    """Refang a defanged IP: ``1[.]2[.]3[.]4`` → ``1.2.3.4``."""
-    return text.replace("[.]", ".")
-
-
-def refang_url(text: str) -> str:
-    """Refang a defanged URL back to its original form."""
-    result = text
-    result = re.sub(r"^hXXps\[://\]", "https://", result, flags=re.IGNORECASE)
-    result = re.sub(r"^hXXp\[://\]", "http://", result, flags=re.IGNORECASE)
-    result = re.sub(r"^fXp\[://\]", "ftp://", result, flags=re.IGNORECASE)
-    return result.replace("[.]", ".")
-
-
-def refang_email(text: str) -> str:
-    """Refang a defanged email back to its original form."""
-    return text.replace("[@]", "@").replace("[.]", ".")
 
 
 def defang(ioc: str, ioc_type: str = "auto") -> str:

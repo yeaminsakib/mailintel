@@ -104,14 +104,6 @@ class TestMitreMapper:
         results = mapper.lookup([])
         assert len(results) == 0
 
-    def test_lookup_single_method(self, mapper: MitreMapper) -> None:
-        t = mapper.lookup_single("macro_execution")
-        assert t is not None
-        assert t.technique_id == "T1059.005"
-
-    def test_lookup_single_missing(self, mapper: MitreMapper) -> None:
-        assert mapper.lookup_single("nope") is None
-
     def test_all_techniques(self, mapper: MitreMapper) -> None:
         all_t = mapper.all_techniques()
         assert len(all_t) == 5
