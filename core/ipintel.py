@@ -269,3 +269,34 @@ LOOKUP_SITES: list[tuple[str, str]] = [
     ("IPinfo", "https://ipinfo.io/{ip}"),
     ("AlienVault OTX", "https://otx.alienvault.com/indicator/ip/{ip}"),
 ]
+
+
+# ---------------------------------------------------------------------- map
+def coordinates(results: dict[str, EnrichmentResult]) -> tuple[float, float] | None:
+    """Latitude and longitude from the location lookup ("loc": "lat,lon"), or None."""
+    result = results.get("ipinfo")
+    if result is None or not result.success:
+        return None
+    try:
+        lat_text, lon_text = str(result.raw.get("loc") or "").split(",")
+        lat, lon = float(lat_text), float(lon_text)
+    except ValueError:
+        return None
+    if not (-90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0) or (lat == 0.0 and lon == 0.0):
+        return None
+    return lat, lon
+
+
+@dataclass(frozen=True)
+class MapLinks:
+    """Full map sites for one point; only the coordinates are in them, never the IP."""
+
+    openstreetmap: str
+    google: str
+
+
+def map_links(lat: float, lon: float, zoom: int = 11) -> MapLinks:
+    return MapLinks(
+        openstreetmap=f"https://www.openstreetmap.org/?mlat={lat:.5f}&mlon={lon:.5f}#map={zoom}/{lat:.5f}/{lon:.5f}",
+        google=f"https://www.google.com/maps/search/?api=1&query={lat:.5f},{lon:.5f}",
+    )

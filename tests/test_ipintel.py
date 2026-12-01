@@ -211,3 +211,95 @@ def test_private_ips_are_never_looked_up(ip_scan, qtbot, monkeypatch):
     window.ip_table.selectAll()
     window.analyse_ips(selected_only=True)
     assert "10.0.0.9" not in {ip for ip, _t in started[-1]}                    # never sent online
+
+
+def _located(loc: str) -> dict:
+    return {"ipinfo": EnrichmentResult("ipinfo", "ipv4", "45.33.32.9", raw={"loc": loc, "city": "Fremont",
+                                                                            "country": "US", "org": "AS63949 Linode"})}
+
+
+def test_coordinates_from_the_location_lookup():
+    from core.ipintel import coordinates
+
+    assert coordinates(_located("37.5483,-121.9886")) == (37.5483, -121.9886)
+    for bad in ("", "0,0", "abc,def", "95,10", "1,2,3"):          # missing, null island, broken, out of range
+        assert coordinates(_located(bad)) is None, bad
+    assert coordinates({"ipinfo": EnrichmentResult("ipinfo", error="HTTP 429")}) is None
+    assert coordinates({}) is None
+
+
+def test_map_links_hold_only_the_coordinates():
+    from core.ipintel import map_links
+
+    links = map_links(37.5483, -121.9886)
+    assert "mlat=37.54830&mlon=-121.98860" in links.openstreetmap
+    assert links.google.endswith("query=37.54830,-121.98860")
+    assert all("45.33" not in u for u in (links.openstreetmap, links.google))
+
+
+def test_ip_page_shows_a_located_ip_on_the_map(ip_scan, qtbot, monkeypatch):
+    from PyQt6.QtWidgets import QPushButton
+
+    from app.dashboard import PAGE_INTEL, DashboardWindow
+    from app.map_dialog import MapDialog
+
+    monkeypatch.setattr("app.dashboard.get_api_key", lambda _slug: None)
+    window = DashboardWindow()
+    qtbot.addWidget(window)
+    window._map_load = False                                  # no map page is fetched in tests
+    window.show_scan(ip_scan)
+    window.select_nav_button(PAGE_INTEL)
+    assert window.show_ip_on_map("45.33.32.9") is None        # not looked up yet
+    assert "No location for 45.33.32.9" in window.statusBar().currentMessage()
+
+    window.on_ip_looked_up("45.33.32.9", _located("37.5483,-121.9886"))
+    window.ip_table.selectRow(0)
+    buttons = [b.text() for b in window.ip_detail_box.parentWidget().findChildren(QPushButton)]
+    assert "🗺️ Show location on map" in buttons
+    dialog = window.show_ip_on_map("45.33.32.9")
+    assert isinstance(dialog, MapDialog) and dialog.isVisible()
+    assert dialog.windowTitle() == "Location of 45.33.32.9"
+    assert "37.54830, -121.98860" in dialog.coords_label.text()
+    dialog.copy_coordinates()
+    from PyQt6.QtWidgets import QApplication
+    assert QApplication.clipboard().text() == "37.54830, -121.98860"
+    assert dialog.zoom == 10
+    dialog.zoom_in()
+    assert dialog.zoom == 11 and dialog.zoom_label.text() == "zoom 11"
+    dialog.close()
+
+
+def test_tile_plan_and_map_picture(qtbot):
+    from core.maptiles import TILE, tile_plan, world_pixel
+
+    assert world_pixel(0.0, 0.0, 1) == (TILE, TILE)                     # the middle of the 2x2 world
+    places = tile_plan(51.4562, -0.9711, 10, 940, 520)
+    assert len(places) >= 12 and all(p.z == 10 for p in places)
+    assert {(p.x, p.y) for p in places} >= {(509, 340)}                 # Reading, England
+    near_dateline = tile_plan(0.0, 179.99, 3, 940, 520)
+    assert min(p.x for p in near_dateline) == 0 and max(p.x for p in near_dateline) == 7   # wraps around
+
+    from PyQt6.QtCore import QBuffer, QIODevice
+    from PyQt6.QtGui import QColor, QImage
+
+    from app.map_dialog import MAP_H, MAP_W, MapDialog, compose_map
+
+    green = QImage(TILE, TILE, QImage.Format.Format_RGB32)
+    green.fill(QColor("#22c55e"))
+    buf = QBuffer()
+    buf.open(QIODevice.OpenModeFlag.WriteOnly)
+    green.save(buf, "PNG")
+    png = bytes(buf.data())
+    picture = compose_map([(p, png) for p in places]).toImage()
+    assert (picture.width(), picture.height()) == (MAP_W, MAP_H)
+    assert picture.pixelColor(20, 20).name() == "#22c55e"             # tiles drawn
+    assert picture.pixelColor(MAP_W // 2, MAP_H // 2).name() == "#e11d48"   # the pin
+
+    calls = []
+    dialog = MapDialog("45.33.32.9", 51.4562, -0.9711, "Reading", fetch=lambda z, x, y: calls.append((z, x, y)) or png)
+    qtbot.addWidget(dialog)
+    qtbot.waitUntil(lambda: not dialog.canvas.pixmap().isNull(), timeout=5000)
+    assert calls and all(c[0] == 10 for c in calls)
+    dialog._fetch = lambda z, x, y: (_ for _ in ()).throw(OSError("offline"))
+    dialog.zoom_in()
+    qtbot.waitUntil(lambda: "could not be loaded" in dialog.canvas.text(), timeout=5000)

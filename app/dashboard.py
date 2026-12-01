@@ -61,6 +61,7 @@ from PyQt6.QtWidgets import (
 from app.config_page import WEIGHTS_PATH, ConfigPage, test_service
 from app.graph_view import GraphPage
 from app.header_page import HeaderAnalysisPage
+from app.map_dialog import MapDialog
 from app.theme import color as theme_color
 from app.theme import translate as theme_translate
 from app.workers import EnrichWorker, IpLookupWorker
@@ -108,6 +109,7 @@ from core.ipintel import (
     LOOKUP_SITES,
     IpRecord,
     IpSummary,
+    coordinates,
     ips_from_ioc_file,
     ips_from_session,
     realness,
@@ -2287,6 +2289,8 @@ class DashboardWindow(QMainWindow):
         self._ip_extra_files: list[str] = []
         self._ip_source_shown: str | None = None
         self._ip_worker: IpLookupWorker | None = None
+        self._map_dialog: MapDialog | None = None
+        self._map_load = True              # False in tests: no map page is fetched
 
         # row 1: where the IPs come from + filter + search
         bar = QFrame()
@@ -2390,6 +2394,8 @@ class DashboardWindow(QMainWindow):
         for col, width in enumerate((140, 150, 170, 64, 170, 180, 120, 116, 150, 90)):
             self.ip_table.setColumnWidth(col, width)
         self.ip_table.itemSelectionChanged.connect(self.on_ip_selected)
+        self.ip_table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.ip_table.customContextMenuRequested.connect(self.show_ip_menu)
         split.addWidget(self.ip_table)
 
         panel = QFrame()
@@ -2641,6 +2647,43 @@ class DashboardWindow(QMainWindow):
         ips = self._selected_ips()
         self._show_ip_details(ips[0] if ips else None)
 
+    def show_ip_menu(self, pos) -> None:
+        """Right-click on the IP table: map, copy, look up."""
+        row = self.ip_table.rowAt(pos.y())
+        if row < 0 or self.ip_table.item(row, 0) is None:
+            return
+        ip = self.ip_table.item(row, 0).text()
+        if ip not in self._selected_ips():
+            self.ip_table.clearSelection()
+            self.ip_table.selectRow(row)
+        menu = QMenu(self)
+        on_map = menu.addAction("🗺️  Show location on map")
+        on_map.triggered.connect(lambda: self.show_ip_on_map(ip))
+        if coordinates(self._ip_lookups.get(ip, {})) is None:
+            on_map.setEnabled(False)
+            on_map.setText("🗺️  Show location on map  (look the IP up first)")
+        menu.addSeparator()
+        menu.addAction("📋  Copy IP").triggered.connect(lambda: QApplication.clipboard().setText(ip))
+        menu.addAction("🛡️  Copy defanged").triggered.connect(lambda: QApplication.clipboard().setText(defang(ip)))
+        look = menu.addAction("🔍  Look up selected IPs")
+        look.triggered.connect(lambda: self.analyse_ips(selected_only=True))
+        look.setEnabled(self._ip_worker is None)
+        menu.exec(self.ip_table.viewport().mapToGlobal(pos))
+
+    def show_ip_on_map(self, ip: str) -> MapDialog | None:
+        """Open the map window for one looked-up IP."""
+        results = self._ip_lookups.get(ip, {})
+        point = coordinates(results)
+        if point is None:
+            self.statusBar().showMessage(f"No location for {ip} yet: tick Location and analyse the IP first.", 6000)
+            return None
+        if self._map_dialog is not None:
+            self._map_dialog.close()
+        self._map_dialog = MapDialog(ip, point[0], point[1], summarize(results).location, parent=self,
+                                     load=self._map_load)
+        self._map_dialog.show()
+        return self._map_dialog
+
     def _show_ip_details(self, ip: str | None) -> None:
         box = self.ip_detail_box
         while box.count():
@@ -2719,6 +2762,12 @@ class DashboardWindow(QMainWindow):
         buttons.addWidget(copy_btn)
         buttons.addWidget(defang_btn)
         box.addLayout(buttons)
+        if coordinates(results) is not None:
+            map_btn = QPushButton("🗺️ Show location on map")
+            map_btn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+            map_btn.setToolTip("Open a map with a pin at this IP's location (only the coordinates are sent)")
+            map_btn.clicked.connect(lambda: self.show_ip_on_map(rec.ip))
+            box.addWidget(map_btn)
 
         if kind.real:
             box.addWidget(self._flow_heading("OPEN IN YOUR BROWSER (only the IP is sent)"))
