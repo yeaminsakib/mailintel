@@ -87,7 +87,8 @@ def test_config_page_keys(qtbot, fake_keyring, monkeypatch):
 
     page = cp.ConfigPage()
     qtbot.addWidget(page)
-    assert [page.tabs.tabText(i).split()[-1] for i in range(page.tabs.count())] == ["keys", "Settings", "rules"]
+    assert [page.tabs.tabText(i).split()[-1] for i in range(page.tabs.count())] == [
+        "keys", "Settings", "scoring", "rules"]
     assert "No key saved" in page.key_status["virustotal"].text()
     assert not page.remove_buttons["virustotal"].isEnabled()
 

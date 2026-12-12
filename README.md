@@ -28,6 +28,8 @@ The Graph page draws from the mail + IOC file you pick. Delete old files wheneve
   - Attachment extraction with MD5, SHA-1, and SHA-256 hashing.
 - **Explainable Risk Scoring (0–100)**:
   - Transparent point-attribution model with full mathematical breakdowns.
+  - **Custom rules**: every finding has its own points and on/off switch, and you decide which scores mean Low, Medium and High risk (Config > Risk scoring).
+  - **Custom detection**: over 100 rules you can switch and adjust, your own rules, and a whitelist and blacklist (Config > Detection rules).
   - Factors in VirusTotal detections, AbuseIPDB confidence, domain age, authentication failures, homoglyph lookalikes (Levenshtein + brand dictionaries), Reply-To mismatches, and macro/executable attachments.
 - **MITRE ATT&CK Matrix Alignment**:
   - Direct mapping of observed email behaviours (e.g. `T1566.001`, `T1566.002`, `T1036`, `T1586.002`, `T1027.006`) using `data/mitre_map.yaml`.
@@ -126,13 +128,31 @@ python main.py
 ```
 
 ### Dashboard Capabilities:
-- **Dash View**: KPI cards for the current scan, the IOC table with IOC risk and mail risk (HIGH / LOW), and the full mail an indicator came from. **Clean All** clears the screen (the saved CSV files stay).
+- **Dash View**: KPI cards for the current scan, the IOC table with IOC risk and mail risk (HIGH / MEDIUM / LOW), and the full mail an indicator came from. **Clean All** clears the screen (the saved CSV files stay).
 - **Graph View**: pick a saved **Mail file** and **IOC file** (each list shows every saved file, newest first, and ends with **Browse...** to open a file from anywhere; the IOC file with the same time stamp as the mail file is chosen for you). Then Sending IP / domain → recipients with mail counts, or **Campaigns → what they share**: which mails belong together and why, with a short written summary in the side panel.
 - **Intel View (IP Intelligence)**: every IP of the current scan or of any saved IOC file, with where it was found (sending server / relay / body) and in how many mails. **Real?** tells public internet addresses from private, reserved and documentation ranges, and after a lookup flags Tor exits, VPNs / proxies and cloud hosting. **Analyse** looks the real IPs up at the ticked services: location and network (ipwho.is without a key, IPinfo with a token), open ports / tags / CVEs (Shodan InternetDB, no key), and with API keys AbuseIPDB, VirusTotal and AlienVault OTX. Private and reserved IPs are never sent anywhere. Right-click a looked-up IP (or use the button in its details) and choose **Show location on map**: a map drawn from OpenStreetMap tiles opens with a pin, zoom buttons and links to OpenStreetMap and Google Maps; only the map position is sent, never the IP. The other tabs show the services' status and the observed MITRE ATT&CK techniques.
-- **Config View**: three tabs.
+- **Config View**: four tabs.
   - *API keys*: one card per service (VirusTotal, AbuseIPDB, AlienVault OTX, abuse.ch, IPinfo) with what it gives, the free plan, step-by-step how to get the key and links to the sign-up and key pages; Save, Test and Remove per key. Keys are kept in the OS keyring only. The keyless services (ipwho.is, Shodan InternetDB, RDAP) can be tested too.
   - *Settings*: dark or light mode (applied at once), read subfolders, size limit for mail files, save scans as CSV, folder for saved scans, and how long to wait for an online service. Saved in `~/.mailintel/settings.json`.
-  - *Detection rules*: the whitelist and the risk-score weights (YAML), checked before saving.
+  - *Risk scoring*: one row per finding with a switch, your points and the default; the Low / Medium / High ranges; Save Changes and Reset to Default. The rules are used by every page and by the command line, and are kept per user account in `~/.mailintel/scoring_rules.json`. Findings that were detected but never scored before (header checks, OTX, abuse.ch, Shodan, Tor / VPN, ...) are listed too and are off until you tick them.
+  - *Detection rules*: which rules run, with what options, plus your own rules and lists (see below).
+- **Detection results**: the mail view lists every rule that matched, what it found, and whether it gives points. Right-click an indicator (Dash or Intel) and choose **Classification** to put it on your whitelist or blacklist.
+
+---
+
+## 🧩 Detection Rules, Whitelist & Blacklist
+
+```
+mail -> rules that are on -> findings -> whitelist / blacklist -> points (Risk scoring) -> Low / Medium / High
+```
+
+- **Rules** and **Advanced rules**: 104 rules in 11 categories: sender, subject, links, QR codes, files, online lookups, headers, mail content, web attack code in links (SQL injection, XSS, SSRF, ...), commands and scripts (PowerShell, LOLBins, persistence, ...) and hiding tricks (base64, HTML smuggling, ...). Each has an on/off switch, a severity and its own options; most lists end with **Other** for your own entry. Switching a rule off means it is not looked for at all.
+- **A finding is not a score.** New rules only report. Tick them in *Risk scoring* if they should give points.
+- **Custom rules**: one or more conditions (link, domain, IP, subject, text, any header, attachment, file hash, QR code, number of links, ...) joined with AND / OR; contains, does not contain, exact, starts / ends with, `*` `?` pattern, regular expression, at least / at most. Rules are data, never program code, and regular expressions run in linear time, so a bad pattern cannot freeze a scan.
+- **Whitelist / Blacklist**: domain, link, IP or network, file hash, e-mail address, QR content, file name. One indicator can be on one list only. If several entries fit, the most exact one decides (link > domain > parent domain; single IP > network). A whitelisted indicator stays visible but gives no points; other findings of the mail, and reports of lookup services, still count.
+- **What it cannot see**: MailIntel reads mail files. Techniques that need network logs, a sandbox or an endpoint agent (DNS tunnelling, beaconing, running malware, ...) are listed as *Not available* with what they would need.
+
+Everything is kept per user account beside the settings file (`~/.mailintel/`): `detection_rules.json`, `indicator_lists.json`, `audit_log.jsonl` (history of changes) and your own version of the rule files. QR codes are read on your computer; no mail content is sent anywhere.
 
 ---
 

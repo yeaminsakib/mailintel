@@ -19,6 +19,8 @@ from email.message import EmailMessage
 from email.parser import BytesParser
 from pathlib import Path
 
+from core.detection.evidence import mail_evidence
+
 from .attachments import extract_attachments
 from .headers import (
     extract_headers,
@@ -30,13 +32,15 @@ from .models import AuthResults, HeaderInfo, ParsedEmail
 from .urls import extract_all_urls
 
 
-def parse_eml_file(filepath: str | Path) -> ParsedEmail:
+def parse_eml_file(filepath: str | Path, read_qr: bool = True) -> ParsedEmail:
     """Parse a single ``.eml`` file into a structured :class:`ParsedEmail`.
 
     Parameters
     ----------
     filepath : str or Path
         Path to the ``.eml`` file on disk.
+    read_qr : bool
+        Also search the pictures for QR codes.
 
     Returns
     -------
@@ -55,13 +59,13 @@ def parse_eml_file(filepath: str | Path) -> ParsedEmail:
 
     file_sha256 = hashlib.sha256(raw_bytes).hexdigest()
 
-    parsed = parse_eml_bytes(raw_bytes)
+    parsed = parse_eml_bytes(raw_bytes, read_qr)
     parsed.filepath = str(filepath)
     parsed.file_sha256 = file_sha256
     return parsed
 
 
-def parse_eml_bytes(raw_bytes: bytes) -> ParsedEmail:
+def parse_eml_bytes(raw_bytes: bytes, read_qr: bool = True) -> ParsedEmail:
     """Parse raw RFC-5322 email bytes into a :class:`ParsedEmail`.
 
     Uses ``email.policy.default`` so that:
@@ -75,6 +79,8 @@ def parse_eml_bytes(raw_bytes: bytes) -> ParsedEmail:
     ----------
     raw_bytes : bytes
         Raw email content.
+    read_qr : bool
+        Also search the pictures for QR codes.
 
     Returns
     -------
@@ -97,6 +103,7 @@ def parse_eml_bytes(raw_bytes: bytes) -> ParsedEmail:
     body_html = _stage(_extract_body, msg, "html", default="")
     urls = _stage(extract_all_urls, body_plain, body_html, default=[])
     attachments = _stage(extract_attachments, msg, default=[])
+    evidence = _stage(mail_evidence, msg, body_plain, body_html, urls, read_qr, default={})
 
     return ParsedEmail(
         headers=headers,
@@ -108,6 +115,7 @@ def parse_eml_bytes(raw_bytes: bytes) -> ParsedEmail:
         body_html=body_html,
         urls=urls,
         attachments=attachments,
+        evidence=evidence,
     )
 
 

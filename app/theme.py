@@ -218,7 +218,6 @@ QTableWidget#iocTable QTableCornerButton::section {
 QTableWidget#iocTable::item {
     padding: 6px 12px;
     border-bottom: 1px solid #1f2533;
-    color: #cbd5e1;
 }
 
 QTableWidget#iocTable::item:selected {

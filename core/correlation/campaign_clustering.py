@@ -384,17 +384,12 @@ class CampaignClusterer:
 
             avg_score = (total_ioc_score / len(camp_iocs)) if camp_iocs else 0.0
             # Campaign score blends max IOC risk with average and size amplifier
-            size_boost = min(15.0, len(comp_eids) * 2.0)
+            # (2 of 15 points per mail by default; the user sets the maximum in the scoring rules)
+            size_boost = self.scorer.rules.points("campaign_size") * min(1.0, len(comp_eids) * 2.0 / 15.0)
             worst_mail = max((float((mail_scores or {}).get(eid, 0.0)) for eid in comp_eids), default=0.0)
             camp_risk = min(100.0, max(0.0, round(max(max_ioc_score, avg_score + size_boost, worst_mail), 1)))
 
-            severity = "LOW"
-            if camp_risk >= 75.0:
-                severity = "CRITICAL"
-            elif camp_risk >= 50.0:
-                severity = "HIGH"
-            elif camp_risk >= 25.0:
-                severity = "MEDIUM"
+            severity = self.scorer.rules.level(camp_risk)
 
             # Campaign naming heuristic
             name = ""

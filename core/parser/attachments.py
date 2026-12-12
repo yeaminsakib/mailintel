@@ -2,13 +2,15 @@
 core/parser/attachments.py
 Extract attachment metadata and compute cryptographic hashes.
 
-Decoded attachment bytes are used **only** for hashing and are never
-retained in memory, executed, or written to disk.
+Decoded attachment bytes are used **only** for hashing and for the facts of the
+detection rules (core.detection.evidence) and are never retained in memory, executed, or written to disk.
 """
 from __future__ import annotations
 
 import hashlib
 from email.message import EmailMessage
+
+from core.detection.evidence import attachment_facts
 
 from .models import AttachmentInfo, FileHashes
 
@@ -85,4 +87,5 @@ def _attachment_from_part(part: EmailMessage) -> AttachmentInfo | None:
         mime_type=part.get_content_type() or "application/octet-stream",
         size=len(payload),
         hashes=compute_hashes(payload),
+        facts=attachment_facts(filename, payload),
     )

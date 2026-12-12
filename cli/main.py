@@ -29,12 +29,13 @@ from rich.progress import BarColumn, Progress, SpinnerColumn, TextColumn
 from rich.table import Table
 
 from core.correlation.campaign_clustering import CampaignClusterer
+from core.detection.engine import Detection, DetectionEngine
 from core.enrichment.manager import EnrichmentManager
 from core.ioc.defang import defang
 from core.scan import MAX_EML_BYTES, FileProblem, discover_eml_files, scan_folder
 from core.scan_csv import save_scan
 from core.scoring.mail_score import score_emails
-from core.scoring.risk_score import RiskScorer
+from core.scoring.risk_score import EmailScore, RiskScorer
 
 app = typer.Typer(
     name="mailintel",
@@ -60,6 +61,32 @@ def _print_problems(problems: list[FileProblem], *, skipped: int = 0, failed: in
         console.print(f"[dim]... and {len(problems) - show} more[/dim]")
     if skipped or failed:
         console.print(f"[yellow]{skipped} skipped (empty / too large), {failed} failed.[/yellow]")
+
+
+def _print_detections(results: dict[int, EmailScore], show: int = 15) -> None:
+    """Which detection rules matched, in how many mails, and if they give points."""
+    mails: dict[str, int] = {}
+    first: dict[str, Detection] = {}
+    for result in results.values():
+        for rule in dict.fromkeys(d.rule for d in result.detections):
+            mails[rule] = mails.get(rule, 0) + 1
+        for d in result.detections:
+            first.setdefault(d.rule, d)
+    if not mails:
+        return
+    table = Table(title="Detection rules that matched", border_style="cyan")
+    table.add_column("Rule")
+    table.add_column("Severity")
+    table.add_column("Mails", justify="right")
+    table.add_column("Example")
+    order = {"High": 0, "Medium": 1, "Low": 2}
+    ranked = sorted(mails, key=lambda r: (order.get(first[r].severity, 3), -mails[r]))
+    for rule in ranked[:show]:
+        d = first[rule]
+        table.add_row(escape(d.name), d.severity, str(mails[rule]), escape(defang(d.evidence)[:70]))
+    console.print(table)
+    if len(ranked) > show:
+        console.print(f"[dim]... and {len(ranked) - show} more rules[/dim]")
 
 
 @app.command()
@@ -127,7 +154,8 @@ def scan(
 
     console.print(f"[green]Found {total_files:,} .eml files to process.[/green]")
 
-    # 2. Scan (in memory)
+    # 2. Scan (in memory) with the user's detection rules and lists
+    engine = DetectionEngine()
     with Progress(
         SpinnerColumn(),
         TextColumn("[progress.description]{task.description}"),
@@ -140,6 +168,7 @@ def scan(
         session = scan_folder(
             folder,
             files=eml_files,
+            engine=engine,
             max_file_bytes=int(max_size_mb * 1024 * 1024),
             progress=lambda current, total, name: progress.update(task, completed=current),
         )
@@ -157,7 +186,7 @@ def scan(
     if report.problems:
         _print_problems(report.problems, skipped=report.skipped, failed=report.failed)
     if save and session.mail_count:
-        saved = save_scan(session, data_dir)
+        saved = save_scan(session, data_dir, engine=engine)
         console.print(f"[green]Saved:[/green] {saved.mail_csv}\n[green]Saved:[/green] {saved.ioc_csv}")
 
     # 3. Enrichment (optional; results are kept for this run only)
@@ -182,10 +211,11 @@ def scan(
         console.print(f"[bold green]✓ Enriched {enriched_count:,} indicators across feeds.[/bold green]")
 
     # 4. Campaign Clustering
-    scorer = RiskScorer()
+    scorer = RiskScorer(engine=engine)
     clusterer = CampaignClusterer(risk_scorer=scorer)
     # same as the Graph page: a campaign is as risky as its riskiest mail
-    mail_scores = {mid: s.score for mid, s in score_emails(scorer, session, session.mails).items()}
+    results = score_emails(scorer, session, session.mails)
+    mail_scores = {mid: s.score for mid, s in results.items()}
     campaigns = clusterer.cluster_emails(session.mails, session.iocs_by_mail(), mail_scores)
     if clusterer.last_truncated:
         console.print(
@@ -200,6 +230,7 @@ def scan(
     table.add_column("Risk Score", justify="right", style="bold")
     table.add_column("Severity", style="bold")
     table.add_column("Frequency", justify="right")
+    table.add_column("List")
 
     for ioc in iocs_list[:15]:
         itype = ioc["type"]
@@ -207,26 +238,25 @@ def scan(
         freq = int(ioc.get("frequency") or 1)
         score_res = scorer.score_ioc(itype, val, enrichment_results=session.enrichments_for(ioc["id"]),
                                      frequency=freq)
-        sev = (
-            "CRITICAL" if score_res.score >= 75
-            else "HIGH" if score_res.score >= 50
-            else "MEDIUM" if score_res.score >= 25
-            else "LOW"
-        )
-        sev_color = "red" if sev == "CRITICAL" else "yellow" if sev == "HIGH" else "green"
+        sev = scorer.rules.level(score_res.score)
+        sev_color = {"HIGH": "red", "MEDIUM": "yellow"}.get(sev, "green")
         table.add_row(
             itype.upper(),
             escape(defang(val)),               # "[@]" and "[.]" must not be read as Rich markup
             f"{score_res.score:.1f}",
             f"[{sev_color}]{sev}[/{sev_color}]",
             f"{freq}x",
+            {"whitelist": "[green]Whitelist[/green]", "blacklist": "[red]Blacklist[/red]"}.get(
+                score_res.classification, "-"),
         )
     console.print(table)
+    _print_detections(results)
     groups = [c for c in campaigns if len(c.email_ids) > 1]
     linked = sum(len(c.email_ids) for c in groups)
-    high = sum(1 for x in mail_scores.values() if x >= 50)
+    high = sum(1 for x in mail_scores.values() if scorer.rules.is_high(x))
     console.print(f"[dim]{len(groups)} campaigns ({linked} of {session.mail_count} mails linked, "
-                  f"{session.mail_count - linked} stand alone); {high} high-risk mails (score >= 50)[/dim]")
+                  f"{session.mail_count - linked} stand alone); {high} high-risk mails "
+                  f"(score >= {scorer.rules.high_min})[/dim]")
     console.print()
 
 

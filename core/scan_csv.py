@@ -30,6 +30,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from core.detection.engine import DetectionEngine
 from core.scan import ScanSession
 
 #: Project root (the folder that holds ``core/``).
@@ -49,11 +50,11 @@ MAIL_COLUMNS: list[str] = [
     "first_hop_ip", "spf", "dkim", "dmarc",
     "reply_to_mismatch", "return_path_mismatch", "url_count", "attachment_count",
     "attachments_json", "flags_json", "received_json", "auth_json", "headers_json",
-    "raw_headers_json", "body",
+    "raw_headers_json", "body", "evidence_json", "detections_json",
 ]
 
 #: Columns of an IOC file: one row per (mail, indicator, place found).
-IOC_COLUMNS: list[str] = ["mail_id", "mail_file", "mail_sha256", "type", "value", "context"]
+IOC_COLUMNS: list[str] = ["mail_id", "mail_file", "mail_sha256", "type", "value", "context", "classification"]
 
 _FORMULA_START = ("=", "+", "-", "@", "\t", "\r", "'")
 
@@ -109,11 +110,16 @@ def _free_stamp(root: Path, when: datetime) -> str:
     return stamp
 
 
-def save_scan(session: ScanSession, root: Path | None = None, when: datetime | None = None) -> SavedScan:
+def save_scan(session: ScanSession, root: Path | None = None, when: datetime | None = None,
+              engine: DetectionEngine | None = None) -> SavedScan:
     """Write *session* as ``mail/mails_<stamp>.csv`` and ``ioc/iocs_<stamp>.csv`` below *root*.
 
-    The paths are also stored on the session (``mail_csv`` / ``ioc_csv``).
+    The paths are also stored on the session (``mail_csv`` / ``ioc_csv``).  The mail
+    file also has what the detection rules found (``detections_json``, for reading) and
+    the facts they work with (``evidence_json``), so :func:`load_scan` can run the rules
+    that are active then.
     """
+    engine = engine or DetectionEngine()
     root = Path(root) if root is not None else data_dir()
     (root / MAIL_DIR).mkdir(parents=True, exist_ok=True)
     (root / IOC_DIR).mkdir(parents=True, exist_ok=True)
@@ -128,7 +134,7 @@ def save_scan(session: ScanSession, root: Path | None = None, when: datetime | N
         for mail in session.mails:
             headers = _json(mail.get("headers_json"))
             auth = _json(mail.get("auth_json"))
-            attachments = [{k: a.get(k) for k in ("filename", "mime_type", "size", "md5", "sha1", "sha256")}
+            attachments = [{k: a.get(k) for k in ("filename", "mime_type", "size", "md5", "sha1", "sha256", "facts")}
                            for a in session.attachments_for(int(mail["id"]))]
             row = {
                 "mail_id": mail["id"], "file_name": mail.get("filename", ""),
@@ -151,6 +157,8 @@ def save_scan(session: ScanSession, root: Path | None = None, when: datetime | N
                 "headers_json": mail.get("headers_json") or "{}",
                 "raw_headers_json": mail.get("raw_headers_json") or "[]",
                 "body": mail.get("body_text", ""),
+                "evidence_json": mail.get("evidence_json") or "{}",
+                "detections_json": json.dumps([d.to_dict() for d in session.detections_for(int(mail["id"]), engine)]),
             }
             writer.writerow([_cell(row[c]) for c in MAIL_COLUMNS])
 
@@ -162,7 +170,8 @@ def save_scan(session: ScanSession, root: Path | None = None, when: datetime | N
             for ioc_id, context in session.links.get(mail_id, []):
                 ioc = session.iocs[ioc_id]
                 writer.writerow([_cell(v) for v in (mail_id, mail.get("filename", ""), mail.get("file_sha256", ""),
-                                                    ioc["type"], ioc["value"], context)])
+                                                    ioc["type"], ioc["value"], context,
+                                                    engine.classify(ioc["type"], ioc["value"]).classification)])
 
     session.mail_csv, session.ioc_csv = str(mail_path), str(ioc_path)
     return SavedScan(stamp, mail_path, ioc_path)
@@ -237,6 +246,7 @@ def load_scan(mail_csv: Path | str, ioc_csv: Path | str | None = None) -> ScanSe
             "reply_to_mismatch": _int(row.get("reply_to_mismatch", "")),
             "return_path_mismatch": _int(row.get("return_path_mismatch", "")),
             "flags_json": row.get("flags_json") or "{}",
+            "evidence_json": row.get("evidence_json") or "{}",             # older files: no column
         }
         session.mails.append(mail)
         session.links.setdefault(mail_id, [])

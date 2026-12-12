@@ -37,6 +37,21 @@ def settings_path() -> Path:
     return Path(override) if override else Path.home() / ".mailintel" / "settings.json"
 
 
+#: the rule files that come with the program
+_SHIPPED = Path(__file__).resolve().parent.parent / "data"
+
+
+def user_rule_file(name: str) -> Path:
+    """Where the user's own version of a rule file is kept."""
+    return settings_path().with_name(name)
+
+
+def rule_file(name: str) -> Path:
+    """The rule file in use: the user's own version if there is one, else the shipped one."""
+    own = user_rule_file(name)
+    return own if own.is_file() else _SHIPPED / name
+
+
 def _clean(name: str, value: Any) -> Any:
     """``value`` if it is valid for ``name``, else the default."""
     default = DEFAULTS[name]

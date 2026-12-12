@@ -59,6 +59,7 @@ class Check:
     level: str                          # bad / warn / info / ok
     title: str
     detail: str = ""
+    finding: str = ""                   # key in core.scoring.rules, if the user can give it points
 
 
 @dataclass
@@ -257,46 +258,53 @@ def _checks(lines: list[tuple[str, str]], hops: list[Hop], auth: list[tuple[str,
     from_dom = _header_domain(from_value)
 
     for method, verdict, level in auth:
+        finding = f"{method.lower()}_fail" if verdict in ("fail", "softfail") else "auth_weak"
         if level == "bad":
             out.append(Check("bad", f"{method} failed ({verdict})",
-                             "The sending server was not allowed to send for this domain, or the mail was changed."))
+                             "The sending server was not allowed to send for this domain, or the mail was changed.",
+                             finding))
         elif level == "warn":
-            out.append(Check("warn", f"{method} {verdict}", "Weak result: the domain does not confirm the sender."))
+            out.append(Check("warn", f"{method} {verdict}", "Weak result: the domain does not confirm the sender.",
+                             finding))
         elif level == "ok":
             out.append(Check("ok", f"{method} passed"))
         else:
-            out.append(Check("info", f"No {method} result", "The receiving server recorded no result."))
+            out.append(Check("info", f"No {method} result", "The receiving server recorded no result.",
+                             "auth_missing"))
 
     name, _addr = parseaddr(from_value)
     shown = _text_domain(name) if "@" in name else None
     if shown and not related_domains(from_dom, shown):
         out.append(Check("bad", "Display name shows another address",
-                         f"The name says {name.strip()} but the real sender domain is {from_dom}."))
+                         f"The name says {name.strip()} but the real sender domain is {from_dom}.",
+                         "display_name_spoof"))
     reply_dom = _header_domain(get("Reply-To"))
     if get("Reply-To") and not related_domains(from_dom, reply_dom):
         out.append(Check("warn", "Reply-To goes to another domain",
-                         f"Answers go to {reply_dom}, not to the sender domain {from_dom}."))
+                         f"Answers go to {reply_dom}, not to the sender domain {from_dom}.", "reply_to_mismatch"))
     rp = get("Return-Path")
     rp_dom = _header_domain(rp)
     if rp and rp.strip("<> ") and not related_domains(from_dom, rp_dom):
         out.append(Check("warn", "Return-Path on another domain",
-                         f"Bounces go to {rp_dom}. Normal for mailing lists and bulk senders, suspicious otherwise."))
+                         f"Bounces go to {rp_dom}. Normal for mailing lists and bulk senders, suspicious otherwise.",
+                         "return_path_mismatch"))
     mid_dom = _header_domain(get("Message-ID").strip("<>"))
     if get("Message-ID") and mid_dom and not related_domains(from_dom, mid_dom):
         out.append(Check("info", "Message-ID from another domain",
-                         f"The Message-ID was created by {mid_dom}, the sender claims {from_dom}."))
+                         f"The Message-ID was created by {mid_dom}, the sender claims {from_dom}.",
+                         "message_id_mismatch"))
     if not get("Message-ID"):
-        out.append(Check("warn", "No Message-ID", "Every normal mail program adds one."))
+        out.append(Check("warn", "No Message-ID", "Every normal mail program adds one.", "message_id_missing"))
 
     if not hops:
-        out.append(Check("warn", "No Received headers", "The delivery path is unknown."))
+        out.append(Check("warn", "No Received headers", "The delivery path is unknown.", "no_received"))
     for hop in hops:
         if "forged" in hop.note:
             out.append(Check("warn", f"Hop {hop.number} may be forged",
-                             "The receiving server could not confirm the name the sender gave."))
+                             "The receiving server could not confirm the name the sender gave.", "hop_forged"))
         if hop.delay is not None and hop.delay < 0:
             out.append(Check("warn", f"Hop {hop.number} has a time before the previous hop",
-                             "Wrong clocks, or a hop written by the sender (forged)."))
+                             "Wrong clocks, or a hop written by the sender (forged).", "hop_time_reversed"))
     sender = next((h for h in hops if h.sending_server), None)
     if sender is not None:
         out.append(Check("info", f"Sending server: {sender.ip}",
@@ -305,7 +313,8 @@ def _checks(lines: list[tuple[str, str]], hops: list[Hop], auth: list[tuple[str,
     first_time = next((h.time for h in hops if h.time is not None), None)
     if date and first_time and abs((first_time - date).total_seconds()) > 86400:
         out.append(Check("warn", "Date header far from the first hop",
-                         f"Written {human_delay((first_time - date).total_seconds())} before the first server saw it."))
+                         f"Written {human_delay((first_time - date).total_seconds())} before the first server saw it.",
+                         "date_far_off"))
     mailer = get("X-Mailer") or get("User-Agent")
     if mailer:
         out.append(Check("info", "Mail program", mailer))

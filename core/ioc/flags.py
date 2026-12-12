@@ -16,6 +16,7 @@ heuristic, documented as such in the thesis.
 from __future__ import annotations
 
 import re
+from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 from email.utils import getaddresses, parseaddr
 
@@ -64,10 +65,11 @@ SUBJECT_PATTERN_LABELS: dict[str, str] = {
 }
 
 
-def describe_flags(email: dict) -> list[str]:
+def describe_flags(email: dict, is_on: Callable[[str], bool] = lambda rule: True) -> list[str]:
     """Readable labels for the flags of a mail row of the scan.
 
-    A row without flags gives an empty list.
+    A row without flags gives an empty list.  *is_on* says if a detection rule is
+    active; flags of inactive rules are left out.
     """
     import json
 
@@ -79,16 +81,18 @@ def describe_flags(email: dict) -> list[str]:
         stored = {}
 
     labels: list[str] = []
-    if email.get("reply_to_mismatch"):
+    if email.get("reply_to_mismatch") and is_on("reply_to_mismatch"):
         labels.append("Reply-To differs from From")
-    if email.get("return_path_mismatch"):
+    if email.get("return_path_mismatch") and is_on("return_path_mismatch"):
         labels.append("Return-Path differs from From")
-    if stored.get("display_name_spoof"):
+    if stored.get("display_name_spoof") and is_on("display_name_spoof"):
         labels.append("display name shows another address")
-    failures = stored.get("auth_failures") or []
+    failures = [f for f in stored.get("auth_failures") or [] if is_on(f"{f}_fail")]
     if failures:
         labels.append("auth failed: " + "/".join(str(f).upper() for f in failures))
     for name in stored.get("subject_patterns") or []:
+        if not is_on(f"subject_{name}"):
+            continue
         labels.append(SUBJECT_PATTERN_LABELS.get(name, name))
     if email.get("attach_count"):
         labels.append(f"{email['attach_count']} attachment(s)")

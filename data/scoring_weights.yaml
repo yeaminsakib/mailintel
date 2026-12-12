@@ -5,7 +5,10 @@
 # each contribution to [0, max_points] and the final per-IOC / per-email
 # score is clamped to [0, 100].
 #
-# Edit this file to retune the model — no code changes required.
+# These are the DEFAULT points.  Every user sets their own points, switches and
+# Low / Medium / High limits in Config > Risk scoring; those are kept in
+# ~/.mailintel/scoring_rules.json and are used instead of the points below.
+# The details (file types, day limits, ...) are always read from this file.
 # ──────────────────────────────────────────────────────────────────────
 
 # ── Enrichment-based factors (per-IOC) ─────────────────────────────
@@ -95,3 +98,9 @@ display_name_spoof:
 subject_lure:
   points_per_category: 2 # urgency / payment / account-security / prize / shipping
   max_points: 6
+
+# -- Combined findings ------------------------------------------------------
+ioc_intelligence:
+  max_points: 35         # half the score of the mail's riskiest indicator, at most this
+campaign_size:
+  max_points: 15         # campaigns only: 2/15 of this per mail

@@ -30,7 +30,9 @@ RUN pip install --no-cache-dir --upgrade pip setuptools wheel && \
     scikit-learn \
     pyvis \
     typer \
-    rich
+    rich \
+    pillow \
+    numpy
 
 # Copy application source code
 COPY core/ ./core/

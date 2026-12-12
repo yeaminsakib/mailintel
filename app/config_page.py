@@ -2,14 +2,17 @@
 app/config_page.py
 The Config page: API keys (with how to get each one), settings and detection rules.
 
-Three tabs:
+Four tabs:
 
 * **API keys** - one card per online service: what it gives, the free plan,
   step-by-step how to get the key, links to the sign-up and key pages, and a
   field to save, test or remove the key.  Keys go to the OS keyring only.
 * **Settings** - dark or light mode, how folders are scanned, where scans are
   saved, how long to wait for a service.  Every change is saved at once.
-* **Detection rules** - the whitelist and the risk-score weights (YAML files).
+* **Risk scoring** - the user's own points per finding and Low / Medium / High
+  limits (app/risk_rules_page.py).
+* **Detection rules** - which rules run and how, custom rules, whitelist, blacklist
+  and the rule files (app/detection_page.py).
 """
 from __future__ import annotations
 
@@ -41,14 +44,54 @@ from PyQt6.QtWidgets import (
 )
 
 from app import theme
-from core import settings
+from app.detection_page import DetectionPanel
+from app.risk_rules_page import RiskRulesPanel
+from app.ui_parts import (
+    BAD as _BAD,
+)
+from app.ui_parts import (
+    INPUT as _INPUT,
+)
+from app.ui_parts import (
+    LINK as _LINK,
+)
+from app.ui_parts import (
+    MUTED as _MUTED,
+)
+from app.ui_parts import (
+    OK as _OK,
+)
+from app.ui_parts import (
+    PLAIN as _PLAIN,
+)
+from app.ui_parts import (
+    PRIMARY as _PRIMARY,
+)
+from app.ui_parts import (
+    TOGGLE as _TOGGLE,
+)
+from app.ui_parts import (
+    WARN as _WARN,
+)
+from app.ui_parts import (
+    button as _button,
+)
+from app.ui_parts import (
+    card as _card,
+)
+from app.ui_parts import (
+    label as _label,
+)
+from app.ui_parts import (
+    scrolled as _scrolled,
+)
+from core import audit, settings
+from core.detection.config import config_path
+from core.detection.lists import lists_path
 from core.enrichment.keys import delete_api_key, get_api_key, set_api_key
 from core.enrichment.manager import _PROVIDER_CLASSES
 from core.scan_csv import data_dir
-
-_DATA_DIR = Path(__file__).resolve().parent.parent / "data"
-WHITELIST_PATH: Path = _DATA_DIR / "whitelist.yaml"
-WEIGHTS_PATH: Path = _DATA_DIR / "scoring_weights.yaml"
+from core.scoring.rules import rules_path
 
 
 @dataclass(frozen=True)
@@ -143,78 +186,6 @@ class _TestThread(QThread):
         self.done.emit(self._slug, ok, msg)
 
 
-# ----------------------------------------------------------------------------- styles
-_CARD = "QFrame#cfgCard { background: #202530; border: 1px solid #2a3140; border-radius: 10px; }"
-_PRIMARY = """
-    QPushButton { background: rgba(0, 240, 255, 0.15); color: #00f0ff; border: 1px solid #00f0ff;
-                  border-radius: 6px; font-weight: 700; font-size: 11px; padding: 0px 14px; }
-    QPushButton:hover { background: #00f0ff; color: #0a0e17; }
-    QPushButton:disabled { color: #64748b; border-color: #334155; background: transparent; }
-"""
-_PLAIN = """
-    QPushButton { background: #1e2432; color: #cbd5e1; border: 1px solid #2d3748;
-                  border-radius: 6px; font-weight: 600; font-size: 11px; padding: 0px 12px; }
-    QPushButton:hover { background: #283144; color: #f1f5f9; }
-    QPushButton:disabled { color: #475569; }
-"""
-_LINK = """
-    QPushButton { background: transparent; color: #38bdf8; border: none; font-size: 11px;
-                  font-weight: 600; padding: 0px 4px; text-align: left; }
-    QPushButton:hover { color: #00f0ff; text-decoration: underline; }
-"""
-_TOGGLE = """
-    QPushButton { background: #1e2432; color: #94a3b8; border: 1px solid #2d3748; border-radius: 8px;
-                  font-size: 13px; font-weight: 700; padding: 10px 22px; }
-    QPushButton:checked { background: rgba(0, 240, 255, 0.15); color: #00f0ff; border: 1px solid #00f0ff; }
-    QPushButton:hover { border: 1px solid #00f0ff; }
-"""
-_INPUT = """
-    QLineEdit, QSpinBox { background: #12141a; border: 1px solid #2d3545; border-radius: 6px;
-                          padding: 6px 10px; color: #f1f5f9; font-size: 12px; }
-    QLineEdit:focus, QSpinBox:focus { border: 1px solid #00f0ff; }
-"""
-_OK, _WARN, _BAD, _MUTED = "#10b981", "#f59e0b", "#f43f5e", "#64748b"
-
-
-def _label(text: str, style: str, wrap: bool = True) -> QLabel:
-    lbl = QLabel(text)
-    lbl.setStyleSheet(style)
-    lbl.setWordWrap(wrap)
-    return lbl
-
-
-def _button(text: str, style: str, slot: Any, height: int = 32) -> QPushButton:
-    btn = QPushButton(text)
-    btn.setStyleSheet(style)
-    btn.setFixedHeight(height)
-    btn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
-    btn.clicked.connect(slot)
-    return btn
-
-
-def _card(title: str, subtitle: str = "") -> tuple[QFrame, QVBoxLayout]:
-    card = QFrame()
-    card.setObjectName("cfgCard")
-    card.setStyleSheet(_CARD)
-    box = QVBoxLayout(card)
-    box.setContentsMargins(18, 14, 18, 16)
-    box.setSpacing(8)
-    box.addWidget(_label(title, "color: #f1f5f9; font-size: 15px; font-weight: 800;"))
-    if subtitle:
-        box.addWidget(_label(subtitle, "color: #94a3b8; font-size: 11px;"))
-    return card, box
-
-
-def _scrolled(content: QWidget) -> QScrollArea:
-    scroll = QScrollArea()
-    scroll.setWidgetResizable(True)
-    scroll.setFrameShape(QFrame.Shape.NoFrame)
-    scroll.setStyleSheet("QScrollArea { background: transparent; }")
-    content.setObjectName("contentContainer")
-    scroll.setWidget(content)
-    return scroll
-
-
 class ConfigPage(QWidget):
     """Config page.  Signals tell the window to redraw after a change."""
 
@@ -253,7 +224,12 @@ class ConfigPage(QWidget):
         """)
         self.tabs.addTab(self._keys_tab(), "🔑  API keys")
         self.tabs.addTab(self._settings_tab(), "⚙  Settings")
-        self.tabs.addTab(self._rules_tab(), "🧩  Detection rules")
+        self.risk_panel = RiskRulesPanel()
+        self.risk_panel.saved.connect(self.rules_changed)
+        self.tabs.addTab(self.risk_panel, "🎯  Risk scoring")
+        self.detection_panel = DetectionPanel(self._rule_files())
+        self.detection_panel.saved.connect(self.rules_changed)
+        self.tabs.addTab(self.detection_panel, "🧩  Detection rules")
         layout.addWidget(self.tabs, 1)
         self.refresh()
 
@@ -538,7 +514,10 @@ class ConfigPage(QWidget):
                 f"Settings: {settings.settings_path()}\n"
                 f"Saved scans: {folder}\n"
                 "API keys: Windows Credential Manager (OS keyring), under the name \"mailintel\"\n"
-                f"Detection rules: {WHITELIST_PATH.parent}")
+                f"Risk scoring rules: {rules_path()}\n"
+                f"Detection rules: {config_path()}\n"
+                f"Whitelist and blacklist: {lists_path()}\n"
+                f"History of changes: {audit.audit_path()}")
         finally:
             self._loading = False
 
@@ -567,36 +546,39 @@ class ConfigPage(QWidget):
             self.theme_changed.emit(settings.DEFAULTS["theme"])
 
     # ------------------------------------------------------------------ detection rules
-    def _rules_tab(self) -> QScrollArea:
+    def _rule_files(self) -> QWidget:
+        """The two rule files as text, for the last part of the Detection rules tab."""
         content = QWidget()
         box = QVBoxLayout(content)
-        box.setContentsMargins(0, 14, 8, 8)
+        box.setContentsMargins(0, 0, 0, 0)
         box.setSpacing(14)
         self.whitelist_editor, self.whitelist_status = self._yaml_card(
-            box, "Whitelist (data/whitelist.yaml)",
-            "Domains that are never reported as indicators in a given place, e.g. google.com in the "
-            "Received chain. A domain listed for one place is still reported elsewhere (a google.com link "
-            "in the body is kept). Add your own mail servers here to cut noise.",
-            WHITELIST_PATH)
+            box, "Noise filter (whitelist.yaml)",
+            "Domains that are never collected as indicators in a given place, e.g. google.com in the "
+            "Received chain. A domain listed for one place is still collected elsewhere (a google.com link "
+            "in the body is kept). Used from the next scan. To trust one indicator, use the Whitelist part instead: "
+            "it stays visible and is only marked.",
+            "whitelist.yaml")
         self.weights_editor, self.weights_status = self._yaml_card(
-            box, "Risk score weights (data/scoring_weights.yaml)",
-            "How many points each finding adds to the risk score (0-100) and the limits of every factor. "
-            "Change a number, press Save, and the scores on Dash are worked out again.",
-            WEIGHTS_PATH)
-        box.addStretch()
-        return _scrolled(content)
+            box, "Scoring details (scoring_weights.yaml)",
+            "File types that count as dangerous, the day limits of a new domain and other details, plus the "
+            "default points. To choose your own points and risk levels, use the Risk scoring tab: your points "
+            "there are used instead of the ones in this file.",
+            "scoring_weights.yaml")
+        return content
 
-    def _yaml_card(self, box: QVBoxLayout, title: str, text: str, path: Path) -> tuple[QPlainTextEdit, QLabel]:
-        card, cbox = _card(title, text)
+    def _yaml_card(self, box: QVBoxLayout, title: str, text: str, name: str) -> tuple[QPlainTextEdit, QLabel]:
+        card, cbox = _card(title, text + " Your version is saved for your user account only.")
         editor = QPlainTextEdit()
         editor.setMinimumHeight(260)
         cbox.addWidget(editor)
         row = QHBoxLayout()
         status = _label("", f"color: {_OK}; font-size: 11px; font-weight: 600;", False)
-        row.addWidget(_button("Save", _PRIMARY, lambda: self.save_yaml(editor, path, status)))
-        row.addWidget(_button("Undo changes", _PLAIN, lambda: self.load_yaml(editor, path, status)))
-        row.addWidget(_button("Open in editor", _PLAIN,
-                              lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(path)))))
+        row.addWidget(_button("Save", _PRIMARY,
+                              lambda: self.save_yaml(editor, settings.user_rule_file(name), status)))
+        row.addWidget(_button("Undo changes", _PLAIN,
+                              lambda: self.load_yaml(editor, settings.rule_file(name), status)))
+        row.addWidget(_button("Back to the original file", _PLAIN, lambda: self.drop_yaml(editor, name, status)))
         row.addWidget(status)
         row.addStretch()
         cbox.addLayout(row)
@@ -613,18 +595,44 @@ class ConfigPage(QWidget):
     def save_yaml(self, editor: QPlainTextEdit, path: Path, status: QLabel) -> bool:
         text = editor.toPlainText()
         try:
-            yaml.safe_load(text)
+            data = yaml.safe_load(text)
         except yaml.YAMLError as exc:
             status.setText("")
             QMessageBox.critical(self, "Not saved", f"The text is not valid YAML, nothing was saved:\n\n{exc}")
             return False
+        if data is not None and not isinstance(data, dict):
+            status.setText("")
+            QMessageBox.critical(self, "Not saved", "The file must have named sections, as in the original. "
+                                                    "Nothing was saved.")
+            return False
+        path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_suffix(path.suffix + ".tmp")
         tmp.write_text(text, encoding="utf-8")
         os.replace(tmp, path)
+        audit.record("Rule files", f"{path.name} changed")
         editor.document().setModified(False)
         status.setText(f"✓ Saved {path.name}")
-        self.rules_changed.emit()
+        self._files_changed()
         return True
+
+    def drop_yaml(self, editor: QPlainTextEdit, name: str, status: QLabel) -> None:
+        """Use the file that comes with MailIntel again."""
+        own = settings.user_rule_file(name)
+        if own.is_file():
+            answer = QMessageBox.question(self, "Back to the original file", f"Delete your own version of {name}?")
+            if answer != QMessageBox.StandardButton.Yes:
+                return
+            own.unlink()
+            audit.record("Rule files", f"{name}: back to the original file")
+        self.load_yaml(editor, settings.rule_file(name))
+        status.setText("✓ The original file is used")
+        self._files_changed()
+
+    def _files_changed(self) -> None:
+        if not self.risk_panel.has_unsaved_changes():
+            self.risk_panel.load()                       # the default points may have changed
+        self.detection_panel.redraw()
+        self.rules_changed.emit()
 
     # ------------------------------------------------------------------
     def refresh(self) -> None:
@@ -634,7 +642,13 @@ class ConfigPage(QWidget):
                 self._show_key_state(service.slug)
         self._show_settings()
         self.saved_label.setText("")
-        for editor, path, status in ((self.whitelist_editor, WHITELIST_PATH, self.whitelist_status),
-                                     (self.weights_editor, WEIGHTS_PATH, self.weights_status)):
+        if not self.risk_panel.has_unsaved_changes():
+            self.risk_panel.load()
+        if self.detection_panel.has_unsaved_changes():
+            self.detection_panel.redraw()
+        else:
+            self.detection_panel.load()
+        for editor, name, status in ((self.whitelist_editor, "whitelist.yaml", self.whitelist_status),
+                                     (self.weights_editor, "scoring_weights.yaml", self.weights_status)):
             if not editor.document().isModified():       # never throw away unsaved edits
-                self.load_yaml(editor, path, status)
+                self.load_yaml(editor, settings.rule_file(name), status)

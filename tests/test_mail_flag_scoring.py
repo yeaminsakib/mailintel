@@ -93,16 +93,17 @@ class TestFactors:
 
 class TestFlagInputs:
     def test_reads_columns_and_json(self) -> None:
-        row = {"return_path_mismatch": 1,
+        row = {"return_path_mismatch": 1, "subject": "Act now",
                "flags_json": '{"display_name_spoof": true, "subject_patterns": ["urgency"], "auth_failures": ["spf"]}'}
         assert email_flag_inputs(row) == {
-            "return_path_mismatch": True, "display_name_spoof": True, "subject_patterns": ["urgency"]}
+            "return_path_mismatch": True, "display_name_spoof": True, "subject_patterns": ["urgency"],
+            "subject": "Act now"}
 
     @pytest.mark.parametrize("row", [{}, {"flags_json": "{}"}, {"flags_json": "garbage"}, {"flags_json": "[1]"},
                                      {"flags_json": None, "return_path_mismatch": 0}])
     def test_old_or_broken_rows_mean_no_flags(self, row: dict) -> None:
         assert email_flag_inputs(row) == {
-            "return_path_mismatch": False, "display_name_spoof": False, "subject_patterns": []}
+            "return_path_mismatch": False, "display_name_spoof": False, "subject_patterns": [], "subject": ""}
 
 
 def _mail(sha: str, *, subject: str, from_addr: str, return_path: str = "", filename: str) -> ParsedEmail:

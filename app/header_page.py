@@ -40,6 +40,7 @@ from PyQt6.QtWidgets import (
 
 from app.theme import color as theme_color
 from app.theme import translate as theme_translate
+from core.detection.config import load_config
 from core.header_analysis import HeaderReport, Hop, analyze_mail, human_delay
 from core.scan_csv import data_dir, list_saved, load_scan, stamp_label
 
@@ -420,6 +421,8 @@ class HeaderAnalysisPage(QWidget):
         if rows:
             self.table.scrollToItem(self.table.item(rows[0].row(), 0))
         self.report = analyze_mail(mail)
+        active = load_config()
+        self.report.checks = [c for c in self.report.checks if not c.finding or active.is_on(c.finding)]
         self._report_mail = mail
         h = _json(mail.get("headers_json"), {})
         subject = str(h.get("subject") or mail.get("subject") or "(no subject)")

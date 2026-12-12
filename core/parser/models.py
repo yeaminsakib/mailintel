@@ -7,6 +7,7 @@ All models are plain dataclasses with no UI or IO dependencies.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from typing import Any
 
 
 @dataclass(frozen=True)
@@ -22,14 +23,16 @@ class FileHashes:
 class AttachmentInfo:
     """Metadata and hashes for an email attachment.
 
-    The raw attachment bytes are used **only** for hash computation and
-    are never retained in memory, executed, or written to disk.
+    The raw attachment bytes are used **only** for the hashes and for small
+    facts (real file type, names inside an archive, ...); they are never
+    retained in memory, executed, or written to disk.
     """
 
     filename: str
     mime_type: str
     size: int  # decoded byte count
     hashes: FileHashes
+    facts: dict[str, Any] = field(default_factory=dict)   # for the detection rules (core.detection.evidence)
 
 
 @dataclass
@@ -87,3 +90,4 @@ class ParsedEmail:
     body_html: str = ""
     urls: list[str] = field(default_factory=list)
     attachments: list[AttachmentInfo] = field(default_factory=list)
+    evidence: dict[str, Any] = field(default_factory=dict)   # facts for the detection rules

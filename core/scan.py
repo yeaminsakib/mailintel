@@ -26,6 +26,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from core.detection.engine import Detection, DetectionEngine
 from core.ioc.collect import collect_iocs
 from core.ioc.flags import compute_flags
 from core.ioc.whitelist import WhitelistPolicy
@@ -128,6 +129,7 @@ def mail_row(parsed: ParsedEmail, mail_id: int, seen_at: str) -> dict[str, Any]:
         "reply_to_mismatch": int(flags.reply_to_mismatch),
         "return_path_mismatch": int(flags.return_path_mismatch),
         "flags_json": json.dumps(flags.to_dict()),
+        "evidence_json": json.dumps(parsed.evidence),
     }
 
 
@@ -147,9 +149,12 @@ class ScanSession:
     ioc_csv: str = ""
     save_error: str = ""      # why saving failed, "" = no problem
     _ioc_ids: dict[tuple[str, str], int] = field(default_factory=dict, repr=False)
+    _detections: dict[int, list[Detection]] = field(default_factory=dict, repr=False)   # mail id -> results
+    _detections_for: str = field(default="", repr=False)     # the rules and lists they were made with
 
     # ---------------------------------------------------------------- building
-    def add_mail(self, parsed: ParsedEmail, whitelist: WhitelistPolicy | None = None) -> dict[str, Any]:
+    def add_mail(self, parsed: ParsedEmail, whitelist: WhitelistPolicy | None = None,
+                 engine: DetectionEngine | None = None) -> dict[str, Any]:
         """Add one parsed mail with its indicators and attachments; return its row."""
         seen_at = _now()
         mail = mail_row(parsed, len(self.mails) + 1, seen_at)
@@ -157,12 +162,14 @@ class ScanSession:
         mail_id = int(mail["id"])
         self.attachments[mail_id] = [
             {"email_id": mail_id, "filename": a.filename, "mime_type": a.mime_type, "size": a.size,
-             "md5": a.hashes.md5, "sha1": a.hashes.sha1, "sha256": a.hashes.sha256}
+             "md5": a.hashes.md5, "sha1": a.hashes.sha1, "sha256": a.hashes.sha256, "facts": a.facts}
             for a in parsed.attachments
         ]
         self.links[mail_id] = []
-        for ioc_type, value, context in collect_iocs(parsed, whitelist):
+        for ioc_type, value, context in collect_iocs(parsed, whitelist, engine.lists if engine else None):
             self.add_link(mail_id, ioc_type, value, context, seen_at)
+        if engine is not None:
+            self.detections_for(mail_id, engine)
         return mail
 
     def add_link(self, mail_id: int, ioc_type: str, value: str, context: str, seen_at: str = "") -> int:
@@ -192,6 +199,18 @@ class ScanSession:
         rows.insert(0, {"ioc_id": ioc_id, "provider": provider, "verdict": verdict, "score": score,
                         "raw": raw, "raw_json": json.dumps(raw, default=str), "fetched_at": _now()})
         self.enrichments[ioc_id] = rows
+
+    # ---------------------------------------------------------------- detection rules
+    def detections_for(self, mail_id: int, engine: DetectionEngine) -> list[Detection]:
+        """What the detection rules find in a mail (worked out once for the same rules and lists)."""
+        if self._detections_for != engine.fingerprint:
+            self._detections, self._detections_for = {}, engine.fingerprint
+        mail_id = int(mail_id)
+        if mail_id not in self._detections:
+            mail = self.mail(mail_id)
+            self._detections[mail_id] = [] if mail is None else engine.detect(
+                mail, self.iocs_for_mail(mail_id), self.attachments_for(mail_id))
+        return self._detections[mail_id]
 
     # ---------------------------------------------------------------- reading
     @property
@@ -317,11 +336,13 @@ def scan_folder(
     progress: ProgressCallback | None = None,
     should_cancel: Callable[[], bool] | None = None,
     whitelist: WhitelistPolicy | None = None,
+    engine: DetectionEngine | None = None,
 ) -> ScanSession:
     """Parse every ``.eml`` below *folder* into a new in-memory :class:`ScanSession`.
 
     Pass *files* (from :func:`discover_eml_files`) to avoid walking twice.  A file
     whose content (SHA-256) was already read in this scan counts as a duplicate.
+    *engine* holds the detection rules and lists (default: the user's saved ones).
     """
     session = ScanSession(folder=str(folder), started_at=_now())
     report = session.report
@@ -329,6 +350,8 @@ def scan_folder(
         files = discover_eml_files(folder, recursive=recursive, limit=limit, problems=report.problems)
     report.files_found = len(files)
     seen: set[str] = set()
+    if engine is None:
+        engine = DetectionEngine()
 
     for index, path in enumerate(files, start=1):
         if should_cancel is not None and should_cancel():
@@ -342,14 +365,14 @@ def scan_folder(
             _record(report, problem)
             continue
         try:
-            parsed = parse_eml_file(path)
+            parsed = parse_eml_file(path, engine.reads_qr)
             if not parsed.file_sha256:  # parse_eml_file returns this when the file cannot be read
                 _record(report, FileProblem(str(path), UNREADABLE, "file could not be read"))
                 continue
             if parsed.file_sha256 in seen:
                 report.duplicates += 1
                 continue
-            session.add_mail(parsed, whitelist)
+            session.add_mail(parsed, whitelist, engine)
         except Exception as exc:  # one bad file must never stop the scan
             logger.debug("Failed to read %s: %s", path, exc, exc_info=True)
             _record(report, FileProblem(str(path), ERROR, f"{type(exc).__name__}: {exc}"))

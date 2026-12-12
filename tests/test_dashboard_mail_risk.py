@@ -1,7 +1,7 @@
 """
 tests/test_dashboard_mail_risk.py
 Dashboard "Mail Risk" column: for each indicator, is a mail of this load that
-contains it HIGH RISK (mail score >= 50) or LOW RISK?  (scan held in memory)
+contains it HIGH, MEDIUM or LOW risk?  (scan held in memory)
 """
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from app.dashboard import MAIL_HIGH_RISK_SCORE, DashboardWindow
+from app.dashboard import DashboardWindow
 from core.scan import scan_folder
 
 PHISH = """Received: from relay.bad.example ([185.220.101.50]) by mx.corp.com; Mon, 2 Nov 2026 10:00:00 +0000
@@ -107,7 +107,7 @@ def test_tooltip_and_row_data_explain_the_verdict(window) -> None:
     assert "1 of 2 mail(s) in this scan are high risk" in tip
     data = window.ioc_table.item(row, 0).data(0x0100)
     assert data["mail_risk"]["high"] == 1 and data["mail_risk"]["total"] == 2
-    assert data["mail_risk"]["max"] >= MAIL_HIGH_RISK_SCORE
+    assert data["mail_risk"]["max"] >= window.scorer.rules.high_min
 
 
 def test_same_score_as_the_mail_view(window) -> None:
@@ -118,7 +118,7 @@ def test_same_score_as_the_mail_view(window) -> None:
     from PyQt6.QtWidgets import QLabel
     texts = " | ".join(lbl.text() for lbl in window.drawer_content.findChildren(QLabel))
     max_score = window.ioc_table.item(row, 0).data(0x0100)["mail_risk"]["max"]
-    assert f"Mail risk score {max_score:.0f}/100" in texts
+    assert f"Mail risk score {max_score:g}/100" in texts
 
 
 def test_mail_risk_is_recomputed_for_a_new_scan(window, tmp_path: Path) -> None:

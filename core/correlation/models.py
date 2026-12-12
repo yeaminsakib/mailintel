@@ -35,7 +35,7 @@ class Campaign:
     risk_score : float
         Overall risk score for the campaign (0.0 to 100.0).
     severity : str
-        Qualitative severity ('LOW', 'MEDIUM', 'HIGH', 'CRITICAL').
+        Qualitative severity ('LOW', 'MEDIUM', 'HIGH').
     """
 
     campaign_id: str

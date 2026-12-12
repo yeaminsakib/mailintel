@@ -10,6 +10,8 @@ pyvis>=0.3
 typer>=0.12
 rich>=13.0
 matplotlib>=3.8
+pillow>=10.0
+numpy>=1.26
 
 # Development and testing dependencies
 pytest>=7.0

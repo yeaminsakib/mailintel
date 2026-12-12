@@ -132,3 +132,13 @@ def normalize_url(url: str) -> str:
         netloc += f":{port}"
 
     return urlunsplit((scheme, netloc, parts.path or "/", parts.query, ""))
+
+
+def qr_url(text: str) -> str:
+    """The web address in a QR code ("" = something else)."""
+    text = text.strip()
+    if re.match(r"^https?://\S+$", text, re.IGNORECASE):
+        return text
+    if re.match(r"^(?:www\.)?(?:[a-z0-9\-]{1,63}\.){1,6}[a-z]{2,20}(?:/\S*)?$", text, re.IGNORECASE):
+        return "http://" + text
+    return ""

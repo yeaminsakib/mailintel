@@ -162,9 +162,9 @@ class TestScanFolder:
         read_paths: list[str] = []
         real_parse = scan_module.parse_eml_file
 
-        def spy(path):
+        def spy(path, read_qr=True):
             read_paths.append(Path(path).name)
-            return real_parse(path)
+            return real_parse(path, read_qr)
 
         monkeypatch.setattr(scan_module, "parse_eml_file", spy)
         report = scan_folder(tmp_path, max_file_bytes=1000).report
@@ -175,7 +175,7 @@ class TestScanFolder:
 
     def test_unreadable_file_is_a_failure(self, tmp_path: Path, monkeypatch) -> None:
         _eml(tmp_path / "a.eml", 1)
-        monkeypatch.setattr(scan_module, "parse_eml_file", lambda p: ParsedEmail(filepath=str(p)))
+        monkeypatch.setattr(scan_module, "parse_eml_file", lambda p, read_qr=True: ParsedEmail(filepath=str(p)))
         report = scan_folder(tmp_path).report
         assert (report.failed, report.new_emails) == (1, 0)
         assert report.problems[0].kind == UNREADABLE
@@ -185,10 +185,10 @@ class TestScanFolder:
             _eml(tmp_path / f"m{i}.eml", i)
         real_add = scan_module.ScanSession.add_mail
 
-        def flaky(self, parsed, whitelist=None):
+        def flaky(self, parsed, whitelist=None, engine=None):
             if parsed.filepath.endswith("m2.eml"):
                 raise RuntimeError("boom")
-            return real_add(self, parsed, whitelist)
+            return real_add(self, parsed, whitelist, engine)
 
         monkeypatch.setattr(scan_module.ScanSession, "add_mail", flaky)
         session = scan_folder(tmp_path)

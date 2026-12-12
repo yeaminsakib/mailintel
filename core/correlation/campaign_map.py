@@ -69,7 +69,6 @@ _CONTEXT_KIND: dict[str, str] = {
 }
 
 SEVERITY_COLORS: dict[str, str] = {
-    "CRITICAL": "#f43f5e",
     "HIGH": "#f97316",
     "MEDIUM": "#eab308",
     "LOW": "#10b981",
@@ -196,7 +195,7 @@ def build_campaign_views(
         shared = [SharedEvidence(labels[k][0], labels[k][1], holders[k]) for k, n in counts.items() if n >= 2]
         shared.sort(key=lambda s: (-len(s.mail_ids), _KIND_ORDER.get(s.kind, 99), s.value.lower()))
         views.append(CampaignView(camp, mails, shared))
-    level = {name: i for i, name in enumerate(SEVERITY_COLORS)}             # CRITICAL first
+    level = {name: i for i, name in enumerate(SEVERITY_COLORS)}             # HIGH first
     views.sort(key=lambda v: (level.get(v.campaign.severity, len(level)), -v.size,
                               -v.campaign.risk_score, v.campaign.campaign_id))
     return views
@@ -304,7 +303,7 @@ def build_campaign_map(views: list[CampaignView], focus: str | None = None, *,
         color = SEVERITY_COLORS.get(c.severity, SEVERITY_COLORS["LOW"])
         nodes.append({
             "id": cid, "level": 0, "shape": "box", "color": _box(color), "borderWidth": 3,
-            "label": f"{c.campaign_id}  ·  {_plural(view.size, 'mail')}\n{c.severity} risk ({c.risk_score:.0f})",
+            "label": f"{c.campaign_id}  ·  {_plural(view.size, 'mail')}\n{c.severity} risk ({c.risk_score:g})",
             "title": escape(f"{c.campaign_id}: {view.headline()}. Click for the mails and the reasons."),
             "font": {"color": "#f8fafc", "size": 15, "face": "Segoe UI, sans-serif"},
         })

@@ -11,11 +11,11 @@ replaces it.  Every scan is also saved as a mail + IOC CSV file pair
 - Graph page: sending IP / domain -> recipients, or the older entity network.
 - Intel page: Real enrichment status (VirusTotal, AbuseIPDB, OTX, URLhaus, RDAP)
   and ATT&CK techniques seen in the scanned mails.
-- Config page: API keys management via keyring, live whitelist editor, and
-  scoring weights editor.
+- Config page: API keys, settings, risk scoring, detection rules, whitelist and blacklist.
 """
 from __future__ import annotations
 
+import html
 import json
 import logging
 import os
@@ -58,7 +58,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from app.config_page import WEIGHTS_PATH, ConfigPage, test_service
+from app.config_page import ConfigPage, test_service
 from app.graph_view import GraphPage
 from app.header_page import HeaderAnalysisPage
 from app.map_dialog import MapDialog
@@ -100,6 +100,8 @@ from core.correlation.flows import (
     build_flows,
     parse_recipient_node_id,
 )
+from core.detection.engine import Detection
+from core.detection.lists import CLASSIFICATIONS, NEUTRAL, WHITELIST, ListError, set_classification
 from core.enrichment.keys import get_api_key
 from core.enrichment.manager import lookup_fields, result_from_row
 from core.enrichment.models import EnrichmentResult
@@ -128,8 +130,13 @@ _PROJECT_ROOT: Path = Path(__file__).resolve().parent.parent
 _DATA_DIR: Path = _PROJECT_ROOT / "data"
 
 
-#: A mail is "HIGH RISK" from this score on (same line as the HIGH / CRITICAL severities).
-MAIL_HIGH_RISK_SCORE: float = 50.0
+#: Text colour of the "Mail Risk" column.
+MAIL_RISK_COLORS: dict[str, str] = {"HIGH": "#ef4444", "MEDIUM": "#eab308", "LOW": "#10b981"}
+
+#: Text colour of a finding by severity.
+FINDING_COLORS: dict[str, str] = {"High": "#ef4444", "Medium": "#eab308", "Low": "#94a3b8"}
+#: Text colour of the "List" column.
+LIST_COLORS: dict[str, str] = {"whitelist": "#10b981", "blacklist": "#ef4444", "neutral": "#64748b"}
 
 #: Rows shown in the Dashboard indicator table (the counters always cover the whole scan).
 DASH_TABLE_LIMIT: int = 300
@@ -185,17 +192,6 @@ GRAPH_VIEW_CHOICES: list[tuple[str, str]] = [
 ]
 
 
-def severity_from_score(score: float) -> str:
-    """Map a 0-100 risk score to a qualitative severity badge."""
-    if score >= 75.0:
-        return "CRITICAL"
-    if score >= 50.0:
-        return "HIGH"
-    if score >= 25.0:
-        return "MEDIUM"
-    return "LOW"
-
-
 # =============================================================================
 # REUSABLE UI BADGES & WIDGETS
 # =============================================================================
@@ -210,7 +206,6 @@ class RiskBadge(QLabel):
         self.setFixedHeight(24)
 
         color_map = {
-            "CRITICAL": ("#ef4444", "rgba(239, 68, 68, 0.15)", "rgba(239, 68, 68, 0.55)"),
             "HIGH":     ("#f97316", "rgba(249, 115, 22, 0.15)", "rgba(249, 115, 22, 0.55)"),
             "MEDIUM":   ("#eab308", "rgba(234, 179, 8, 0.15)", "rgba(234, 179, 8, 0.55)"),
             "LOW":      ("#10b981", "rgba(16, 185, 129, 0.15)", "rgba(16, 185, 129, 0.55)"),
@@ -479,7 +474,7 @@ class DashboardWindow(QMainWindow):
         kpi_defs = [
             ("total_emails", "TOTAL EMAILS", "0", "Mails in this scan", "#00f0ff"),
             ("unique_iocs", "UNIQUE IOCS", "0", "Indicators in this scan", "#38bdf8"),
-            ("high_risk", "HIGH-RISK MAILS", "0", "Mail score >= 50 in this scan", "#ef4444"),
+            ("high_risk", "HIGH-RISK MAILS", "0", "", "#ef4444"),
             ("sending_ips", "SENDING IPS", "0", "Different first external hops", "#f59e0b"),
         ]
 
@@ -513,6 +508,8 @@ class DashboardWindow(QMainWindow):
             cl.addWidget(s_lbl)
             kpi_row.addWidget(card, 1)
             self.kpi_cards[key] = v_lbl
+            if key == "high_risk":
+                self.high_risk_note = s_lbl
 
         layout.addLayout(kpi_row)
 
@@ -540,16 +537,11 @@ class DashboardWindow(QMainWindow):
 
         self.ioc_table = QTableWidget()
         self.ioc_table.setObjectName("iocTable")
-        self.ioc_table.setColumnCount(6)
+        self.ioc_table.setColumnCount(7)
         self.ioc_table.setHorizontalHeaderLabels([
-            "Indicator Value", "Type", "IOC Risk", "Mail Risk", "Frequency", "Last Seen"
+            "Indicator Value", "Type", "IOC Risk", "Mail Risk", "Frequency", "Last Seen", "List"
         ])
-        for column, tip in (
-            (2, "Risk of the indicator itself (lookalike domain, threat-intel lookups, how often it appears)."),
-            (3, f"Risk of the mail(s) in this scan that contain the indicator. HIGH RISK = at least one of "
-                f"them scores {MAIL_HIGH_RISK_SCORE:.0f} or more out of 100. Click the row to see the mail."),
-        ):
-            self.ioc_table.horizontalHeaderItem(column).setToolTip(tip)
+        self._show_risk_limits()
         self.ioc_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.ioc_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.ioc_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
@@ -568,6 +560,7 @@ class DashboardWindow(QMainWindow):
         hdr.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
         hdr.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
         hdr.setSectionResizeMode(5, QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setSectionResizeMode(6, QHeaderView.ResizeMode.ResizeToContents)
 
         table_layout.addWidget(self.ioc_table)
         main_splitter.addWidget(table_container)
@@ -767,6 +760,22 @@ class DashboardWindow(QMainWindow):
             if data:
                 self.remove_ioc_from_load(data["id"], data["value"])
 
+    def _show_risk_limits(self) -> None:
+        """Texts of the Dash page that name the user's risk levels."""
+        rules = self.scorer.rules
+        levels = (f"Low 0-{rules.low_max}, Medium {rules.medium_min}-{rules.medium_max}, "
+                  f"High {rules.high_min}-100 (change them in Config > Risk scoring).")
+        self.high_risk_note.setText(f"Mail score >= {rules.high_min} in this scan")
+        for column, tip in (
+            (2, "Risk of the indicator itself (lookalike domain, threat-intel lookups, how often it appears). "
+                + levels),
+            (3, "Risk of the riskiest mail in this scan that contains the indicator. " + levels
+                + " Click the row to see the mail."),
+        ):
+            header = self.ioc_table.horizontalHeaderItem(column)
+            if header is not None:
+                header.setToolTip(tip)
+
     def _load_scores(self, session: ScanSession) -> dict[int, dict[str, Any]]:
         """Score every indicator of the scan once (until the scan or a lookup changes)."""
         if self._load_score_cache is None:
@@ -780,6 +789,7 @@ class DashboardWindow(QMainWindow):
                 cache[int(row["id"])] = {
                     "score": result.score, "breakdown": result.breakdown,
                     "behaviour_tags": result.behaviour_tags, "enrichments": enrichments,
+                    "classification": result.classification,
                 }
             self._load_score_cache = cache
         return self._load_score_cache
@@ -794,7 +804,7 @@ class DashboardWindow(QMainWindow):
                 scores = [mail_scores.get(e, 0.0) for e in email_ids]
                 risk[ioc_id] = {
                     "max": max(scores, default=0.0),
-                    "high": sum(1 for x in scores if x >= MAIL_HIGH_RISK_SCORE),
+                    "high": sum(1 for x in scores if self.scorer.rules.is_high(x)),
                     "total": len(scores),
                 }
             self._mail_risk_cache = risk
@@ -839,7 +849,7 @@ class DashboardWindow(QMainWindow):
         visible = [i for i in scores if i not in self._hidden_ioc_ids]
         self.kpi_cards["total_emails"].setText(f"{session.mail_count:,}")
         self.kpi_cards["unique_iocs"].setText(f"{len(visible):,}")
-        high_mails = sum(1 for x in self._load_mail_scores.values() if x >= MAIL_HIGH_RISK_SCORE)
+        high_mails = sum(1 for x in self._load_mail_scores.values() if self.scorer.rules.is_high(x))
         self.kpi_cards["high_risk"].setText(f"{high_mails:,}")
         sending = {m["first_hop_ip"] for m in session.mails if m.get("first_hop_ip")}
         self.kpi_cards["sending_ips"].setText(f"{len(sending):,}")
@@ -896,19 +906,20 @@ class DashboardWindow(QMainWindow):
             bw_layout = QHBoxLayout(badge_widget)
             bw_layout.setContentsMargins(4, 2, 4, 2)
             bw_layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            bw_layout.addWidget(RiskBadge(severity_from_score(score)))
+            bw_layout.addWidget(RiskBadge(self.scorer.rules.level(score)))
             self.ioc_table.setCellWidget(row_idx, 2, badge_widget)
 
-            high = risk["high"] > 0
-            text = "HIGH RISK" if high else "LOW RISK"
+            level = self.scorer.rules.level(risk["max"])
+            high = level == "HIGH"
+            text = f"{level} RISK"
             if high and risk["total"] > 1:
                 text += f"  ({risk['high']} of {risk['total']} mails)"
             risk_item = QTableWidgetItem(text)
             risk_item.setFont(QFont("Segoe UI", 9, QFont.Weight.Bold))
-            risk_item.setForeground(theme_color("#ef4444" if high else "#10b981"))
+            risk_item.setForeground(theme_color(MAIL_RISK_COLORS[level]))
             risk_item.setToolTip(
-                f"Riskiest mail containing it scores {risk['max']:.0f}/100 "
-                f"(HIGH RISK from {MAIL_HIGH_RISK_SCORE:.0f}). "
+                f"Riskiest mail containing it scores {risk['max']:g}/100 "
+                f"(high risk from {self.scorer.rules.high_min}). "
                 f"{risk['high']} of {risk['total']} mail(s) in this scan are high risk.")
             self.ioc_table.setItem(row_idx, 3, risk_item)
 
@@ -922,6 +933,13 @@ class DashboardWindow(QMainWindow):
             seen_item.setFont(QFont("Segoe UI", 9))
             seen_item.setForeground(theme_color("#64748b"))
             self.ioc_table.setItem(row_idx, 5, seen_item)
+
+            listed = str(info.get("classification") or NEUTRAL)
+            list_item = QTableWidgetItem(CLASSIFICATIONS[listed])
+            list_item.setFont(QFont("Segoe UI", 9))
+            list_item.setForeground(theme_color(LIST_COLORS[listed]))
+            list_item.setToolTip("Right-click to put the indicator on your whitelist or blacklist")
+            self.ioc_table.setItem(row_idx, 6, list_item)
 
             self.ioc_table.setRowHeight(row_idx, 38)
 
@@ -1002,7 +1020,7 @@ class DashboardWindow(QMainWindow):
         for r, row in enumerate(rows):
             for c, text in enumerate(row):
                 cell = QTableWidgetItem(text)
-                cell.setToolTip(text)
+                cell.setToolTip(f"<span>{html.escape(text)}</span>")      # text of a mail, never HTML
                 table.setItem(r, c, cell)
         hdr = table.horizontalHeader()
         for c in range(len(headers)):
@@ -1074,8 +1092,8 @@ class DashboardWindow(QMainWindow):
         add(self._mail_label(mail.get("subject") or headers.get("subject") or "(no subject)",
                              "color: #f1f5f9; font-size: 15px; font-weight: 800;"))
         verdict = QHBoxLayout()
-        verdict.addWidget(RiskBadge(severity_from_score(result.score)))
-        verdict.addWidget(self._mail_label(f"Mail risk score {result.score:.0f}/100",
+        verdict.addWidget(RiskBadge(self.scorer.rules.level(result.score)))
+        verdict.addWidget(self._mail_label(f"Mail risk score {result.score:g}/100",
                                            "color: #e2e8f0; font-size: 12px; font-weight: 700;"), 1)
         target.addLayout(verdict)
 
@@ -1101,10 +1119,24 @@ class DashboardWindow(QMainWindow):
                 form.addRow(self._mail_heading(name), self._mail_label(str(value)))
         target.addLayout(form)
 
-        flags = describe_flags(mail)
+        active = self.scorer.detect
+        flags = describe_flags(mail, active.is_on)
         if flags:
             add(self._mail_heading("WARNING FLAGS"))
             add(self._mail_label("; ".join(flags), "color: #f59e0b; font-size: 12px;"))
+
+        if result.detections:
+            add(self._mail_heading(f"DETECTION RESULTS ({len(result.detections)})"))
+            for d in result.detections:
+                line = self._mail_label(f"{d.severity}  ·  {d.name}  ·  {self._detection_effect(d)}",
+                                        f"color: {FINDING_COLORS.get(d.severity, '#94a3b8')}; font-size: 12px;"
+                                        " font-weight: 700;")
+                add(line)
+                add(self._mail_label(d.evidence[:300] + (f"\n{d.note}" if d.note else ""),
+                                     "color: #cbd5e1; font-size: 11px; margin-left: 10px;"))
+            add(self._mail_label("Found by the rules that are on in Config > Detection rules. A finding changes the "
+                                 "score only if it is ticked in Config > Risk scoring.",
+                                 "color: #64748b; font-size: 11px;"))
 
         add(self._mail_heading("WHY THIS SCORE"))
         add(self._mail_label("\n".join(f"+{f.points:.1f}  {f.factor}: {f.reason}" for f in result.breakdown)
@@ -1121,8 +1153,9 @@ class DashboardWindow(QMainWindow):
                 for i, h in enumerate(hops, start=1)]))
 
         add(self._mail_heading(f"INDICATORS IN THIS MAIL ({len(iocs)})"))
-        ioc_table = self._plain_table(["Type", "Value", "Where"], [
-            (str(i["type"]), str(i["value"]), str(i.get("context") or "")) for i in iocs])
+        ioc_table = self._plain_table(["Type", "Value", "Where", "List"], [
+            (str(i["type"]), str(i["value"]), str(i.get("context") or ""),
+             CLASSIFICATIONS[self.scorer.engine.classify(i["type"], i["value"]).classification]) for i in iocs])
         selected_id = int(getattr(self, "_mail_view_ioc", {}).get("id", -1))
         for r, i in enumerate(iocs):
             if int(i["id"]) == selected_id:
@@ -1143,6 +1176,58 @@ class DashboardWindow(QMainWindow):
         body.setPlainText(mail.get("body_text") or
                           "(This mail has no readable text body.)")
         add(body)
+
+    def _detection_effect(self, found: Detection) -> str:
+        """What a finding does to the score, in a few words."""
+        if not found.counted:
+            return "whitelisted"
+        rules = self.scorer.rules
+        return "counts" if rules.is_on(found.finding) and rules.points(found.finding) else "no points"
+
+    # ------------------------------------------------------------------
+    # Whitelist / blacklist
+    # ------------------------------------------------------------------
+    def classification_menu(self, menu: QMenu, ioc_type: str, value: str) -> QMenu:
+        """Submenu "Classification": whitelist, blacklist or neutral."""
+        match = self.scorer.engine.classify(ioc_type, value)
+        sub = menu.addMenu(f"🏷  Classification: {CLASSIFICATIONS[match.classification]}")
+        for key, text in CLASSIFICATIONS.items():
+            action = sub.addAction(text)
+            action.setCheckable(True)
+            action.setChecked(key == match.classification)
+            action.triggered.connect(lambda _=False, k=key: self.classify_indicator(ioc_type, value, k))
+        return sub
+
+    def classify_indicator(self, ioc_type: str, value: str, classification: str) -> bool:
+        """Put an indicator on a list or take it off; all open results follow at once."""
+        before = self.scorer.engine.classify(ioc_type, value)
+        if classification == WHITELIST and before.classification != WHITELIST:
+            lookups = [e for i in (self.session.iocs.values() if self.session else ())
+                       if (i["type"], i["value"]) == (ioc_type, value)
+                       for e in (self.session.enrichments_for(i["id"]) if self.session else ())]
+            if any(e.get("verdict") == "malicious" for e in lookups):
+                answer = QMessageBox.question(
+                    self, "Reported as malicious", f"A lookup service reported {value} as malicious.\n\n"
+                    "Its report keeps counting in the score. Whitelist it anyway?")
+                if answer != QMessageBox.StandardButton.Yes:
+                    return False
+        try:
+            set_classification(ioc_type, value, classification)
+        except (ListError, OSError) as exc:
+            QMessageBox.warning(self, "Not changed", str(exc))
+            return False
+        shown = getattr(self, "_mail_view_ioc", {})
+        open_now = self.session.iocs.get(int(shown.get("id", -1))) if self.session else None
+        self.on_rules_changed()
+        self.config_page.detection_panel.redraw()
+        if open_now is not None and open_now["value"] == shown["value"]:
+            self.show_mails_for_ioc(shown)
+        now = self.scorer.engine.classify(ioc_type, value)
+        text = f"✓ {value}: {CLASSIFICATIONS[now.classification]}"
+        if now.classification != classification and now.entry is not None:
+            text += f"  (the entry {now.entry.value} on the {now.classification} still covers it)"
+        self.statusBar().showMessage(text, 6000)
+        return True
 
     # =========================================================================
     # CONTEXT MENU & DEFANG / RE-ENRICH ACTIONS
@@ -1170,6 +1255,7 @@ class DashboardWindow(QMainWindow):
         copy_raw_act = menu.addAction(f"📋 Copy Raw ({ioc_val})")
         menu.addSeparator()
         reenrich_act = menu.addAction("🔄 Re-enrich Indicator")
+        self.classification_menu(menu, ioc_type, ioc_val)
         menu.addSeparator()
         remove_act = menu.addAction("🗑 Delete from this scan   (Del)")
         restore_act = (menu.addAction(f"↺ Show removed indicators again ({len(self._hidden_ioc_ids)})")
@@ -1923,7 +2009,7 @@ class DashboardWindow(QMainWindow):
             if view is None:
                 return
             c = view.campaign
-            self._drawer_badge(f"CAMPAIGN  ·  {c.severity} RISK ({c.risk_score:.0f})",
+            self._drawer_badge(f"CAMPAIGN  ·  {c.severity} RISK ({c.risk_score:g})",
                                SEVERITY_COLORS.get(c.severity, "#94a3b8"))
             self._drawer_value(f"{c.campaign_id}: {view.size} mails")
             reason = QLabel(view.headline())
@@ -2632,6 +2718,7 @@ class DashboardWindow(QMainWindow):
                 if result.success:
                     session.add_enrichment(rec.ioc_id, **lookup_fields(result))
             self._load_score_cache = None
+            self._mail_risk_cache = None
         self._render_ip_table()
         if ip in self._selected_ips():
             self._show_ip_details(ip)
@@ -2672,6 +2759,7 @@ class DashboardWindow(QMainWindow):
         look = menu.addAction("🔍  Look up selected IPs")
         look.triggered.connect(lambda: self.analyse_ips(selected_only=True))
         look.setEnabled(self._ip_worker is None)
+        self.classification_menu(menu, "ipv6" if ":" in ip else "ipv4", ip)
         return menu
 
     def show_ip_on_map(self, ip: str) -> MapDialog | None:
@@ -2898,10 +2986,17 @@ class DashboardWindow(QMainWindow):
         self.config_page.refresh()
 
     def on_rules_changed(self) -> None:
-        """The weights or the whitelist were saved: score the scan again."""
-        self.scorer = RiskScorer(weights_path=WEIGHTS_PATH)
-        self.statusBar().showMessage("✓ Rules saved; scores worked out again.", 4000)
+        """The scoring rules or the whitelist were saved: score the scan again, on every page."""
+        self.scorer = RiskScorer()
+        self.clusterer.scorer = self.scorer
+        self._load_score_cache = None
+        self._mail_risk_cache = None
+        self._show_risk_limits()
         self.load_dash_data()
+        self._show_mail_placeholder()                 # an open mail still shows its old score
+        if self._current_campaigns:
+            self.load_graph_data()
+        self.statusBar().showMessage("✓ Rules saved; scores worked out again.", 4000)
 
     def on_theme_changed(self, _name: str) -> None:
         """Redraw what is drawn with colours of its own (tables, graph, header report)."""

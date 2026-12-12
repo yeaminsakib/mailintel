@@ -24,7 +24,6 @@ from app.dashboard import (
     PAGE_INTEL,
     DashboardWindow,
     RiskBadge,
-    severity_from_score,
 )
 from core.correlation.campaign_map import ALONE_ID
 from core.scan import ScanSession, scan_folder
@@ -68,17 +67,6 @@ def window(qapp, session: ScanSession) -> DashboardWindow:
 
 def _row_of(window: DashboardWindow, value: str) -> int:
     return next(r for r in range(window.ioc_table.rowCount()) if window.ioc_table.item(r, 0).text() == value)
-
-
-def test_severity_from_score():
-    assert severity_from_score(90.0) == "CRITICAL"
-    assert severity_from_score(75.0) == "CRITICAL"
-    assert severity_from_score(60.0) == "HIGH"
-    assert severity_from_score(50.0) == "HIGH"
-    assert severity_from_score(35.0) == "MEDIUM"
-    assert severity_from_score(25.0) == "MEDIUM"
-    assert severity_from_score(15.0) == "LOW"
-    assert severity_from_score(0.0) == "LOW"
 
 
 def test_dashboard_starts_empty(qapp):

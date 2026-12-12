@@ -7,22 +7,25 @@ Pure business logic (no Qt, nothing stored): the scanner calls
 """
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 from core.ioc.extractors import (
     extract_email_addresses,
     extract_ipv4,
     extract_ipv6,
 )
-from core.ioc.normalize import domain_from_url, email_domain, normalize_domain, normalize_url
-from core.ioc.whitelist import WhitelistPolicy
+from core.ioc.normalize import domain_from_url, email_domain, normalize_domain, normalize_url, qr_url
+from core.ioc.whitelist import WhitelistPolicy, current_whitelist
 from core.parser.models import ParsedEmail
 
-# Module-level whitelist loaded once
-_WHITELIST = WhitelistPolicy.load()
+if TYPE_CHECKING:
+    from core.detection.lists import IndicatorLists
 
 
 def collect_iocs(
     parsed: ParsedEmail,
     whitelist: WhitelistPolicy | None = None,
+    lists: IndicatorLists | None = None,
 ) -> list[tuple[str, str, str]]:
     """``(type, value, context)`` for every indicator in *parsed*, without repeats.
 
@@ -30,13 +33,17 @@ def collect_iocs(
     * body URLs (normalised) and their domains - whitelisted domains skipped;
     * From / Reply-To / Return-Path addresses and their domains;
     * host names of external Received hops;
-    * MD5 / SHA-1 / SHA-256 of every attachment.
+    * MD5 / SHA-1 / SHA-256 of every attachment;
+    * links in QR codes and their domains.
+
+    *whitelist* is the noise filter (``data/whitelist.yaml``).  An indicator on the
+    user's blacklist (*lists*) is always collected, also if the noise filter has it.
 
     The same value can appear with several contexts (e.g. a domain that is both
     the sender domain and a URL host); each pair is listed once.
     """
     if whitelist is None:
-        whitelist = _WHITELIST
+        whitelist = current_whitelist()
     found: list[tuple[str, str, str]] = []
     seen: set[tuple[str, str, str]] = set()
 
@@ -45,6 +52,10 @@ def collect_iocs(
         if value and key not in seen:
             seen.add(key)
             found.append(key)
+
+    def skip(ioc_type: str, value: str, domain: str, context: str) -> bool:
+        return whitelist.is_whitelisted(domain, context=context) and \
+            not (lists is not None and lists.classify(ioc_type, value).classification == "blacklist")
 
     # 1. IPs from the Received chain (infrastructure)
     for hop in parsed.received_chain:
@@ -61,7 +72,7 @@ def collect_iocs(
     for raw_url in parsed.urls:
         url = normalize_url(raw_url)
         domain = domain_from_url(url)
-        if domain and whitelist.is_whitelisted(domain, context="body_url"):
+        if domain and skip("url", url, domain, "body_url"):
             continue
         add("url", url, "body_url")
         if domain:
@@ -71,7 +82,7 @@ def collect_iocs(
     header_text = " ".join([parsed.headers.from_addr, parsed.headers.reply_to, parsed.headers.return_path])
     for addr in extract_email_addresses(header_text):
         domain = email_domain(addr)
-        if domain and whitelist.is_whitelisted(domain, context="sender"):
+        if domain and skip("email", addr, domain, "sender"):
             continue
         add("email", addr, "header_email")
         if domain:
@@ -80,7 +91,7 @@ def collect_iocs(
     # 4b. Host names of external Received hops (the relay's own name)
     for hop in parsed.received_chain:
         host = normalize_domain(hop.from_host) if hop.is_external else None
-        if host and not whitelist.is_whitelisted(host, context="infrastructure"):
+        if host and not skip("domain", host, host, "infrastructure"):
             add("domain", host, "received_host")
 
     # 5. Attachment hashes
@@ -91,5 +102,13 @@ def collect_iocs(
             ("hash_sha256", att.hashes.sha256),
         ):
             add(hash_type, hash_val, "attachment_hash")
+
+    # 6. Links in QR codes
+    for text in parsed.evidence.get("qr") or ():
+        url = normalize_url(qr_url(text)) if qr_url(text) else ""
+        domain = domain_from_url(url)
+        if url and not (domain and skip("url", url, domain, "body_url")):
+            add("url", url, "qr_code")
+            add("domain", domain or "", "qr_code")
 
     return found

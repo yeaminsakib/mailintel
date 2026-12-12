@@ -17,6 +17,8 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+from core import settings
+
 try:
     import yaml
     _HAS_YAML = True
@@ -91,8 +93,7 @@ class WhitelistPolicy:
         ``PyYAML`` is not installed.
         """
         if yaml_path is None:
-            project_root = Path(__file__).resolve().parent.parent.parent
-            yaml_path = project_root / "data" / "whitelist.yaml"
+            yaml_path = settings.rule_file("whitelist.yaml")
 
         yaml_path = Path(yaml_path)
 
@@ -143,3 +144,19 @@ class WhitelistPolicy:
                 return True
 
         return False
+
+
+_current: tuple[tuple[str, float], WhitelistPolicy] | None = None
+
+
+def current_whitelist() -> WhitelistPolicy:
+    """The whitelist file in use.  It is read again after a change, so no restart is needed."""
+    global _current
+    path = settings.rule_file("whitelist.yaml")
+    try:
+        key = (str(path), path.stat().st_mtime)
+    except OSError:
+        key = (str(path), 0.0)
+    if _current is None or _current[0] != key:
+        _current = (key, WhitelistPolicy.load(path))
+    return _current[1]
