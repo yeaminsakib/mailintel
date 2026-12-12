@@ -135,7 +135,8 @@ class MapDialog(QDialog):
             return
         if self._thread is not None and self._thread.isRunning():
             return
-        self.canvas.setText("Loading the map...")
+        if self.canvas.pixmap().isNull():          # first load; on zoom the old map stays until the new one is ready
+            self.canvas.setText("Loading the map...")
         self._thread = _TileThread(self._fetch, self.lat, self.lon, self.zoom, self)
         self._thread.done.connect(self.show_tiles)
         self._thread.start()

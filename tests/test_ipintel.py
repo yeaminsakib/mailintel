@@ -249,6 +249,8 @@ def test_ip_page_shows_a_located_ip_on_the_map(ip_scan, qtbot, monkeypatch):
     window._map_load = False                                  # no map page is fetched in tests
     window.show_scan(ip_scan)
     window.select_nav_button(PAGE_INTEL)
+    menu = window.ip_menu("45.33.32.9")
+    assert not menu.actions()[0].isEnabled() and "look the IP up first" in menu.actions()[0].text()
     assert window.show_ip_on_map("45.33.32.9") is None        # not looked up yet
     assert "No location for 45.33.32.9" in window.statusBar().currentMessage()
 
@@ -256,6 +258,7 @@ def test_ip_page_shows_a_located_ip_on_the_map(ip_scan, qtbot, monkeypatch):
     window.ip_table.selectRow(0)
     buttons = [b.text() for b in window.ip_detail_box.parentWidget().findChildren(QPushButton)]
     assert "🗺️ Show location on map" in buttons
+    assert window.ip_menu("45.33.32.9").actions()[0].isEnabled()
     dialog = window.show_ip_on_map("45.33.32.9")
     assert isinstance(dialog, MapDialog) and dialog.isVisible()
     assert dialog.windowTitle() == "Location of 45.33.32.9"

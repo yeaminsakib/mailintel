@@ -2656,6 +2656,10 @@ class DashboardWindow(QMainWindow):
         if ip not in self._selected_ips():
             self.ip_table.clearSelection()
             self.ip_table.selectRow(row)
+        self.ip_menu(ip).exec(self.ip_table.viewport().mapToGlobal(pos))
+
+    def ip_menu(self, ip: str) -> QMenu:
+        """The right-click menu of one IP (map, copy, look up)."""
         menu = QMenu(self)
         on_map = menu.addAction("🗺️  Show location on map")
         on_map.triggered.connect(lambda: self.show_ip_on_map(ip))
@@ -2668,7 +2672,7 @@ class DashboardWindow(QMainWindow):
         look = menu.addAction("🔍  Look up selected IPs")
         look.triggered.connect(lambda: self.analyse_ips(selected_only=True))
         look.setEnabled(self._ip_worker is None)
-        menu.exec(self.ip_table.viewport().mapToGlobal(pos))
+        return menu
 
     def show_ip_on_map(self, ip: str) -> MapDialog | None:
         """Open the map window for one looked-up IP."""
