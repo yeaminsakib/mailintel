@@ -101,10 +101,11 @@ from core.correlation.flows import (
     parse_recipient_node_id,
 )
 from core.detection.engine import Detection
-from core.detection.lists import CLASSIFICATIONS, NEUTRAL, WHITELIST, ListError, set_classification
+from core.detection.lists import BLACKLIST, CLASSIFICATIONS, NEUTRAL, WHITELIST
 from core.enrichment.keys import get_api_key
 from core.enrichment.manager import lookup_fields, result_from_row
 from core.enrichment.models import EnrichmentResult
+from core.enrichment.store import lookup_store
 from core.ioc.defang import defang
 from core.ioc.flags import describe_flags
 from core.ipintel import (
@@ -719,6 +720,7 @@ class DashboardWindow(QMainWindow):
         self._mail_risk_cache = None
         self._load_mail_scores = {}
         if session is not None:
+            self._use_saved_lookups(session)
             self.hide_scan_progress(session.report.to_dict())
             if session.mail_csv:
                 self.statusBar().showMessage(
@@ -728,6 +730,17 @@ class DashboardWindow(QMainWindow):
                 QMessageBox.warning(self, "Scan not saved",
                                     f"The scan is shown, but its CSV files could not be written:\n{session.save_error}")
         self.refresh_all_data()
+
+    @staticmethod
+    def _use_saved_lookups(session: ScanSession) -> None:
+        """Give the IPs of a new scan what earlier lookups said about them (from the CSV file, not online)."""
+        store = lookup_store()
+        for ioc in list(session.iocs.values()):
+            if ioc["type"] in ("ipv4", "ipv6"):
+                known = {e["provider"] for e in session.enrichments_for(ioc["id"])}
+                for name, result in store.all_for(ioc["value"]).items():
+                    if name not in known:
+                        session.add_enrichment(ioc["id"], **lookup_fields(result))
 
     def clean_dashboard(self) -> None:
         """"Clean All": empty the Dashboard; the scan's saved CSV files stay."""
@@ -938,7 +951,7 @@ class DashboardWindow(QMainWindow):
             list_item = QTableWidgetItem(CLASSIFICATIONS[listed])
             list_item.setFont(QFont("Segoe UI", 9))
             list_item.setForeground(theme_color(LIST_COLORS[listed]))
-            list_item.setToolTip("Right-click to put the indicator on your whitelist or blacklist")
+            list_item.setToolTip("Your lists are in Config > Detection rules > Whitelist and Blacklist")
             self.ioc_table.setItem(row_idx, 6, list_item)
 
             self.ioc_table.setRowHeight(row_idx, 38)
@@ -1182,52 +1195,40 @@ class DashboardWindow(QMainWindow):
         if not found.counted:
             return "whitelisted"
         rules = self.scorer.rules
-        return "counts" if rules.is_on(found.finding) and rules.points(found.finding) else "no points"
+        effect = "counts" if rules.is_on(found.finding) and rules.points(found.finding) else "no points"
+        return f"BLACKLISTED, {effect}" if found.classification == BLACKLIST else effect
 
     # ------------------------------------------------------------------
     # Whitelist / blacklist
     # ------------------------------------------------------------------
-    def classification_menu(self, menu: QMenu, ioc_type: str, value: str) -> QMenu:
-        """Submenu "Classification": whitelist, blacklist or neutral."""
+    def add_list_actions(self, menu: QMenu, ioc_type: str, value: str) -> None:
+        """Two separate ways to the two lists.  Neither of them changes a list by itself."""
         match = self.scorer.engine.classify(ioc_type, value)
-        sub = menu.addMenu(f"🏷  Classification: {CLASSIFICATIONS[match.classification]}")
-        for key, text in CLASSIFICATIONS.items():
-            action = sub.addAction(text)
-            action.setCheckable(True)
-            action.setChecked(key == match.classification)
-            action.triggered.connect(lambda _=False, k=key: self.classify_indicator(ioc_type, value, k))
-        return sub
+        menu.addSeparator()
+        state = menu.addAction(f"🏷  {match.reason() or CLASSIFICATIONS[match.classification]}")
+        state.setEnabled(False)
+        menu.addAction("☑  Select in the Whitelist…").triggered.connect(
+            lambda: self.open_list(WHITELIST, ioc_type, value))
+        menu.addAction("⛔  Enter in the Blacklist form…").triggered.connect(
+            lambda: self.open_list(BLACKLIST, ioc_type, value))
 
-    def classify_indicator(self, ioc_type: str, value: str, classification: str) -> bool:
-        """Put an indicator on a list or take it off; all open results follow at once."""
-        before = self.scorer.engine.classify(ioc_type, value)
-        if classification == WHITELIST and before.classification != WHITELIST:
-            lookups = [e for i in (self.session.iocs.values() if self.session else ())
-                       if (i["type"], i["value"]) == (ioc_type, value)
-                       for e in (self.session.enrichments_for(i["id"]) if self.session else ())]
-            if any(e.get("verdict") == "malicious" for e in lookups):
-                answer = QMessageBox.question(
-                    self, "Reported as malicious", f"A lookup service reported {value} as malicious.\n\n"
-                    "Its report keeps counting in the score. Whitelist it anyway?")
-                if answer != QMessageBox.StandardButton.Yes:
-                    return False
-        try:
-            set_classification(ioc_type, value, classification)
-        except (ListError, OSError) as exc:
-            QMessageBox.warning(self, "Not changed", str(exc))
-            return False
-        shown = getattr(self, "_mail_view_ioc", {})
-        open_now = self.session.iocs.get(int(shown.get("id", -1))) if self.session else None
-        self.on_rules_changed()
-        self.config_page.detection_panel.redraw()
-        if open_now is not None and open_now["value"] == shown["value"]:
-            self.show_mails_for_ioc(shown)
-        now = self.scorer.engine.classify(ioc_type, value)
-        text = f"✓ {value}: {CLASSIFICATIONS[now.classification]}"
-        if now.classification != classification and now.entry is not None:
-            text += f"  (the entry {now.entry.value} on the {now.classification} still covers it)"
-        self.statusBar().showMessage(text, 6000)
-        return True
+    def open_list(self, which: str, ioc_type: str, value: str) -> None:
+        """Open the Whitelist or Blacklist screen for an indicator; the user ticks or submits it there."""
+        page = self.config_page
+        self.select_nav_button(PAGE_CONFIG)
+        page.tabs.setCurrentWidget(page.detection_panel)
+        if which == WHITELIST:
+            page.detection_panel.open_whitelist(ioc_type, value)
+        else:
+            page.detection_panel.open_blacklist(ioc_type, value)
+
+    def scan_indicators(self) -> list[tuple[str, str, bool]]:
+        """Type, value and "reported as malicious" of every indicator of the open scan."""
+        if self.session is None:
+            return []
+        return [(i["type"], i["value"],
+                 any(e.get("verdict") == "malicious" for e in self.session.enrichments_for(i["id"])))
+                for i in self.session.iocs.values()]
 
     # =========================================================================
     # CONTEXT MENU & DEFANG / RE-ENRICH ACTIONS
@@ -1254,8 +1255,10 @@ class DashboardWindow(QMainWindow):
         copy_defanged_act = menu.addAction(f"🛡️ Copy Defanged ({defanged_val})")
         copy_raw_act = menu.addAction(f"📋 Copy Raw ({ioc_val})")
         menu.addSeparator()
-        reenrich_act = menu.addAction("🔄 Re-enrich Indicator")
-        self.classification_menu(menu, ioc_type, ioc_val)
+        is_ip = ioc_type in ("ipv4", "ipv6")
+        reenrich_act = menu.addAction("🔄 Re-enrich Indicator" + (" (saved results first)" if is_ip else ""))
+        online_act = menu.addAction("🌐 Ask online again (uses API quota)") if is_ip else None
+        self.add_list_actions(menu, ioc_type, ioc_val)
         menu.addSeparator()
         remove_act = menu.addAction("🗑 Delete from this scan   (Del)")
         restore_act = (menu.addAction(f"↺ Show removed indicators again ({len(self._hidden_ioc_ids)})")
@@ -1267,6 +1270,8 @@ class DashboardWindow(QMainWindow):
         elif action == copy_raw_act:
             self.copy_raw_ioc(ioc_val)
         elif action == reenrich_act:
+            self.re_enrich_ioc(ioc_id, ioc_type, ioc_val, freq, refresh=not is_ip)
+        elif online_act is not None and action == online_act:
             self.re_enrich_ioc(ioc_id, ioc_type, ioc_val, freq)
         elif action == remove_act:
             self.remove_ioc_from_load(ioc_id, ioc_val)
@@ -1288,9 +1293,9 @@ class DashboardWindow(QMainWindow):
             clipboard.setText(val)
         self.statusBar().showMessage(f"Copied raw IOC to clipboard: {val}", 4000)
 
-    def re_enrich_ioc(self, ioc_id: int, ioc_type: str, val: str, freq: int) -> None:
-        """Launch background thread to re-enrich the indicator."""
-        self.statusBar().showMessage(f"⏳ Querying live intelligence for {val}...", 5000)
+    def re_enrich_ioc(self, ioc_id: int, ioc_type: str, val: str, freq: int, refresh: bool = True) -> None:
+        """Look the indicator up in the background; ``refresh=False`` uses the saved lookups of an IP first."""
+        self.statusBar().showMessage(f"⏳ Looking up {val}...", 5000)
 
         worker = EnrichWorker(
             ioc_id=ioc_id,
@@ -1298,6 +1303,7 @@ class DashboardWindow(QMainWindow):
             ioc_value=val,
             frequency=freq,
             parent=self,
+            refresh=refresh,
         )
         session = self.session
 
@@ -2436,10 +2442,17 @@ class DashboardWindow(QMainWindow):
         self.ip_analyse_all_btn.clicked.connect(lambda: self.analyse_ips(selected_only=False))
         self.ip_analyse_sel_btn = QPushButton("Analyse selected")
         self.ip_analyse_sel_btn.clicked.connect(lambda: self.analyse_ips(selected_only=True))
+        self.ip_refresh_btn = QPushButton("🌐 Ask online again")
+        self.ip_refresh_btn.setToolTip("Looks the selected IPs up at the services again and replaces the saved "
+                                       "results. This uses your API quota.")
+        self.ip_refresh_btn.clicked.connect(lambda: self.analyse_ips(selected_only=True, refresh=True))
+        tip = "Saved results are used first; only what is not saved yet is looked up online."
+        self.ip_analyse_all_btn.setToolTip(tip)
+        self.ip_analyse_sel_btn.setToolTip(tip)
         self.ip_stop_btn = QPushButton("■ Stop")
         self.ip_stop_btn.setEnabled(False)
         self.ip_stop_btn.clicked.connect(self.stop_ip_lookups)
-        for btn in (self.ip_analyse_all_btn, self.ip_analyse_sel_btn, self.ip_stop_btn):
+        for btn in (self.ip_analyse_all_btn, self.ip_analyse_sel_btn, self.ip_refresh_btn, self.ip_stop_btn):
             btn.setFixedHeight(32)
             btn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
             actions.addWidget(btn)
@@ -2594,6 +2607,13 @@ class DashboardWindow(QMainWindow):
                 error = f"Could not read {Path(source).name}: {exc}"
         else:
             self._ip_records = []
+        store = lookup_store()
+        for rec in self._ip_records:                         # lookups of earlier days, from the CSV file
+            if rec.kind.real:
+                for name, result in store.all_for(rec.ip).items():
+                    known = self._ip_lookups.setdefault(rec.ip, {})
+                    if name not in known or not known[name].success or known[name].looked_up_at < result.looked_up_at:
+                        known[name] = result
         self._render_ip_table()
         if error:
             self.ip_summary_label.setText(error)
@@ -2670,13 +2690,17 @@ class DashboardWindow(QMainWindow):
                                           else "This IOC file has no IP addresses.")
         self.ip_analyse_all_btn.setEnabled(real_count > 0 and self._ip_worker is None)
         self.ip_analyse_sel_btn.setEnabled(bool(records) and self._ip_worker is None)
+        self.ip_refresh_btn.setEnabled(bool(records) and self._ip_worker is None)
 
     def _selected_ips(self) -> list[str]:
         return [self.ip_table.item(i.row(), 0).text() for i in self.ip_table.selectionModel().selectedRows()
                 if self.ip_table.item(i.row(), 0)]
 
-    def analyse_ips(self, selected_only: bool = False) -> None:
-        """Look the (selected or all) real IPs up at the ticked services, in the background."""
+    def analyse_ips(self, selected_only: bool = False, refresh: bool = False) -> None:
+        """Look the (selected or all) real IPs up at the ticked services, in the background.
+
+        Saved results are used first; ``refresh`` asks the services again.
+        """
         if self._ip_worker is not None:
             return
         providers = [slug for slug, box in self.ip_provider_boxes.items() if box.isChecked() and box.isEnabled()]
@@ -2691,7 +2715,7 @@ class DashboardWindow(QMainWindow):
             QMessageBox.information(self, "IP Analysis", "Select at least one real (public) IP. Private and "
                                     "reserved IPs are never sent to an online service.")
             return
-        worker = IpLookupWorker(targets, providers, parent=self)
+        worker = IpLookupWorker(targets, providers, parent=self, refresh=refresh)
         worker.looked_up.connect(self.on_ip_looked_up)
         worker.progress.connect(lambda done, total, ip: self.ip_progress_label.setText(
             f"Looking up {done + 1} of {total}: {ip}" if ip else f"Done: {total} IPs looked up"))
@@ -2700,6 +2724,7 @@ class DashboardWindow(QMainWindow):
         self.ip_stop_btn.setEnabled(True)
         self.ip_analyse_all_btn.setEnabled(False)
         self.ip_analyse_sel_btn.setEnabled(False)
+        self.ip_refresh_btn.setEnabled(False)
         if skipped:
             self.statusBar().showMessage(f"{skipped} private / reserved IP(s) skipped: never sent online", 6000)
         worker.start()
@@ -2710,7 +2735,10 @@ class DashboardWindow(QMainWindow):
             self.ip_progress_label.setText("Stopping after the current IP...")
 
     def on_ip_looked_up(self, ip: str, results: dict[str, EnrichmentResult]) -> None:
-        self._ip_lookups.setdefault(ip, {}).update(results)
+        known = self._ip_lookups.setdefault(ip, {})
+        for name, result in results.items():             # a failed try never replaces an earlier answer
+            if result.success or name not in known or not known[name].success:
+                known[name] = result
         session = self._ip_source_session
         rec = next((r for r in self._ip_records if r.ip == ip), None)
         if session is not None and rec is not None and rec.ioc_id is not None:
@@ -2724,10 +2752,15 @@ class DashboardWindow(QMainWindow):
             self._show_ip_details(ip)
 
     def on_ip_lookups_finished(self, cancelled: bool) -> None:
-        self._ip_worker = None
+        worker, self._ip_worker = self._ip_worker, None
         self.ip_stop_btn.setEnabled(False)
-        if cancelled:
-            self.ip_progress_label.setText("Stopped.")
+        text = "Stopped." if cancelled else "Done."
+        if worker is not None:
+            text += f" {worker.from_file} answers from the saved file, {worker.online} online"
+            text += f", {worker.failed} failed." if worker.failed else "."
+            if worker.problem:
+                text += f" {worker.problem}"
+        self.ip_progress_label.setText(text)
         self._render_ip_table()
 
     def on_ip_selected(self) -> None:
@@ -2756,10 +2789,13 @@ class DashboardWindow(QMainWindow):
         menu.addSeparator()
         menu.addAction("📋  Copy IP").triggered.connect(lambda: QApplication.clipboard().setText(ip))
         menu.addAction("🛡️  Copy defanged").triggered.connect(lambda: QApplication.clipboard().setText(defang(ip)))
+        again = menu.addAction("🌐  Ask online again (uses API quota)")
+        again.triggered.connect(lambda: self.analyse_ips(selected_only=True, refresh=True))
+        again.setEnabled(self._ip_worker is None)
         look = menu.addAction("🔍  Look up selected IPs")
         look.triggered.connect(lambda: self.analyse_ips(selected_only=True))
         look.setEnabled(self._ip_worker is None)
-        self.classification_menu(menu, "ipv6" if ":" in ip else "ipv4", ip)
+        self.add_list_actions(menu, "ipv6" if ":" in ip else "ipv4", ip)
         return menu
 
     def show_ip_on_map(self, ip: str) -> MapDialog | None:
@@ -2843,6 +2879,10 @@ class DashboardWindow(QMainWindow):
         facts_table.horizontalHeader().setVisible(False)
         facts_table.setMinimumHeight(6 + 28 * len(facts))
         box.addWidget(facts_table)
+        dates = [f"{name} {r.looked_up_at[:10]}" for name, r in results.items() if r.success and r.looked_up_at]
+        if dates:
+            text("Looked up: " + ", ".join(dates) + ". Saved in ip_lookups.csv; \"Ask online again\" renews it.",
+                 "color: #64748b; font-size: 11px;")
         for err in info.errors:
             text("⚠ " + err, "color: #f59e0b; font-size: 11px;")
 
@@ -2979,6 +3019,7 @@ class DashboardWindow(QMainWindow):
         page = ConfigPage(self)
         page.keys_changed.connect(self.load_intel_data)
         page.rules_changed.connect(self.on_rules_changed)
+        page.detection_panel.scan_indicators = self.scan_indicators
         page.theme_changed.connect(self.on_theme_changed)
         return page
 

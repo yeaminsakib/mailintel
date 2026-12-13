@@ -35,7 +35,9 @@ class EnrichmentResult:
     error : str | None
         Error message if the query failed.
     cached : bool
-        ``True`` if this result is an earlier lookup reused from the scan session.
+        ``True`` if this result is an earlier lookup (from the scan session or the saved CSV file).
+    looked_up_at : str
+        When the service was asked (ISO time), ``""`` if not known.
     """
 
     provider: str
@@ -47,6 +49,7 @@ class EnrichmentResult:
     raw: dict[str, Any] = field(default_factory=dict)
     error: str | None = None
     cached: bool = False
+    looked_up_at: str = ""
 
     @property
     def success(self) -> bool:

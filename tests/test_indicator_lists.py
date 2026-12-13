@@ -1,6 +1,8 @@
 """Whitelist and blacklist: entries, conflicts, precedence, and their effect on a scan."""
 from __future__ import annotations
 
+import json
+from dataclasses import replace
 from email.message import EmailMessage
 from pathlib import Path
 
@@ -27,7 +29,7 @@ from core.detection.lists import (
     load_lists,
     make_entry,
     remove_entry,
-    set_classification,
+    save_selection,
 )
 from core.parser.eml_parser import parse_eml_bytes
 from core.scan import ScanSession
@@ -42,7 +44,8 @@ def black(kind: str, value: str, below: bool = False) -> Entry:
 
 
 def white(kind: str, value: str, below: bool = False) -> Entry:
-    return make_entry(kind, value, WHITELIST, below)
+    """A whitelist entry that is ticked and saved."""
+    return replace(make_entry(kind, value, WHITELIST, below), checked=True)
 
 
 def mail(text: str) -> bytes:
@@ -129,12 +132,50 @@ class TestLists:
     def test_broad_whitelist_entries_warn(self, entry: Entry, warns: bool) -> None:
         assert bool(broad_warning(entry)) is warns
 
-    def test_classify_an_indicator_of_a_scan(self) -> None:
-        set_classification("hash_sha256", SHA, BLACKLIST)
-        set_classification("ipv4", "8.8.8.8", WHITELIST)
-        set_classification("ipv4", "8.8.8.8", BLACKLIST)
-        set_classification("hash_sha256", SHA, NEUTRAL)
-        assert [(e.kind, e.classification) for e in load_lists().entries] == [("ip", BLACKLIST)]
+    def test_new_whitelist_entry_is_not_ticked_and_has_no_effect(self) -> None:
+        add_entry(make_entry("domain", "site-a.com", WHITELIST))
+        lists = load_lists()
+        assert [e.checked for e in lists.entries] == [False]
+        assert lists.classify("domain", "site-a.com").classification == NEUTRAL
+
+    def test_only_ticked_entries_are_whitelisted_and_it_is_kept(self) -> None:
+        for name in ("a", "b", "c", "d"):
+            add_entry(make_entry("domain", f"site-{name}.com", WHITELIST))
+        save_selection({("domain", "site-a.com"): True, ("domain", "site-c.com"): True})     # several at once
+        listed = {n: load_lists().classify("domain", f"site-{n}.com").classification for n in "abcd"}
+        assert listed == {"a": WHITELIST, "b": NEUTRAL, "c": WHITELIST, "d": NEUTRAL}
+        save_selection({("domain", "site-a.com"): False})
+        assert load_lists().classify("domain", "site-a.com").classification == NEUTRAL
+        assert len(load_lists().entries) == 4                                                # still in the list
+        assert "no longer whitelisted: site-a.com" in audit.read()[0]["change"]
+
+    def test_ticked_indicator_of_a_scan_is_added(self) -> None:
+        save_selection({}, [make_entry("ip", "8.8.8.8", WHITELIST)])
+        assert load_lists().classify("ipv4", "8.8.8.8").classification == WHITELIST
+        add_entry(black("ip", "9.9.9.9"))
+        with pytest.raises(ConflictError):
+            save_selection({}, [make_entry("ip", "9.9.9.9", WHITELIST)])
+        save_selection({("ip", "9.9.9.9"): True})                                           # no tick boxes there
+        assert load_lists().classify("ipv4", "9.9.9.9").classification == BLACKLIST
+
+    def test_edited_entry_has_to_be_ticked_again(self) -> None:
+        save_selection({}, [make_entry("domain", "site-a.com", WHITELIST)])
+        change_entry(load_lists().entries[0], make_entry("domain", "site-a.com", WHITELIST, note="partner"))
+        assert load_lists().entries[0].checked                                              # only the note changed
+        change_entry(load_lists().entries[0], make_entry("domain", "site-a.com", WHITELIST, below=True))
+        assert not load_lists().entries[0].checked
+
+    def test_unticked_entry_does_not_stop_the_blacklist(self) -> None:
+        add_entry(make_entry("domain", "site-a.com", WHITELIST))
+        add_entry(black("domain", "site-a.com"))
+        assert [e.classification for e in load_lists().entries] == [BLACKLIST]
+
+    def test_file_of_the_first_version_keeps_its_trust(self) -> None:
+        row = {"kind": "domain", "value": "site-a.com", "classification": "whitelist"}
+        lists_path().write_text(json.dumps({"version": 1, "entries": [row]}), encoding="utf-8")
+        assert load_lists().classify("domain", "site-a.com").classification == WHITELIST
+        lists_path().write_text(json.dumps({"version": 2, "entries": [row]}), encoding="utf-8")
+        assert load_lists().classify("domain", "site-a.com").classification == NEUTRAL
 
 
 class TestPrecedence:
@@ -188,6 +229,23 @@ class TestEffectOnAScan:
         assert plain.score > 0 and trusted.score == 0
         shown = [d for d in trusted.detections if d.rule == "homoglyph_domain"]
         assert shown and not any(d.counted for d in shown) and shown[0].classification == WHITELIST
+
+    def test_unticked_entry_changes_nothing_in_a_scan(self) -> None:
+        plain = result(self.BAD, IndicatorLists())
+        listed = result(self.BAD, IndicatorLists([make_entry("domain", "paypa1.com", WHITELIST)]))
+        assert (listed.score, listed.detections) == (plain.score, plain.detections) and plain.score > 0
+
+    def test_trusted_site_does_not_hide_an_attack_in_its_link(self) -> None:
+        text = "See http://site-a.com/setup.exe now"
+        wide = result(text, IndicatorLists([white("domain", "site-a.com")]))
+        hit = next(d for d in wide.detections if d.rule == "url_download")
+        assert hit.counted and hit.classification == WHITELIST and "still counts" in hit.note
+        exact = result(text, IndicatorLists([white("url", "site-a.com/setup.exe")]))
+        assert not next(d for d in exact.detections if d.rule == "url_download").counted
+
+    def test_scan_never_fills_a_list(self) -> None:
+        result(self.BAD, load_lists())
+        assert load_lists().entries == () and not lists_path().exists()
 
     def test_label_only_policy_keeps_the_points(self) -> None:
         lists = IndicatorLists([white("domain", "paypa1.com")])

@@ -1,11 +1,16 @@
 """
 core/detection/lists.py
-The user's whitelist and blacklist.
+The user's whitelist and blacklist.  They work differently on purpose:
 
-One entry has exactly one classification, so the same indicator can never be on
-both lists.  An indicator that is on neither list is "neutral".
+* **Whitelist** = a list of candidates with a tick box.  Adding an entry trusts
+  nothing; only an entry that is ticked *and saved* (``checked``) is whitelisted.
+* **Blacklist** = entries the user typed in and submitted.  They are active at once.
+  Nothing in a scan ever adds one.
 
-Which entry decides when several match (for example a blacklisted domain and a
+One indicator can be on one list only.  Everything else is "neutral" (unclassified),
+also an entry of the whitelist that is not ticked.
+
+Which active entry decides when several match (for example a blacklisted domain and a
 whitelisted page on it)?  **The most specific one**::
 
     exact link > part of a link > e-mail address > exact domain > parent domain
@@ -38,7 +43,7 @@ from core.ioc.normalize import domain_from_url, email_domain, normalize_domain, 
 logger = logging.getLogger(__name__)
 
 WHITELIST, BLACKLIST, NEUTRAL = "whitelist", "blacklist", "neutral"
-CLASSIFICATIONS: dict[str, str] = {WHITELIST: "Whitelist", BLACKLIST: "Blacklist", NEUTRAL: "Neutral"}
+CLASSIFICATIONS: dict[str, str] = {WHITELIST: "Whitelisted", BLACKLIST: "Blacklisted", NEUTRAL: "Unclassified"}
 
 #: kind of entry -> text on the screen
 KINDS: dict[str, str] = {
@@ -87,10 +92,16 @@ class Entry:
     below: bool = False           # also subdomains of a domain / pages below a link
     note: str = ""
     added: str = ""
+    checked: bool = False         # whitelist only: ticked and saved by the user
 
     @property
     def key(self) -> tuple[str, str]:
         return self.kind, self.value
+
+    @property
+    def active(self) -> bool:
+        """True if the entry has an effect on a scan."""
+        return self.classification == BLACKLIST or self.checked
 
     def scope(self) -> str:
         """What the entry covers besides the value itself."""
@@ -128,6 +139,15 @@ class Entry:
                 (self.value[-1] in "/?=&" or value[len(self.value)] in "/?#&"):
             return 3000 + min(len(self.value), 1900)
         return 0
+
+
+def entry_key(ioc_type: str, value: str) -> tuple[str, str] | None:
+    """Kind and stored value of an indicator of a scan, ``None`` if it cannot be on a list."""
+    kind = _KIND_OF_IOC.get(ioc_type, ioc_type)
+    try:
+        return kind, clean_value(kind, value)
+    except ListError:
+        return None
 
 
 def _url_host(url: str) -> str:
@@ -274,9 +294,13 @@ class IndicatorLists:
 
     def __init__(self, entries: list[Entry] | None = None) -> None:
         self.entries: tuple[Entry, ...] = tuple(entries or ())
+        self.active: tuple[Entry, ...] = tuple(e for e in self.entries if e.active)
+        self._known: dict[tuple[str, str], Entry] = {}
         self._exact: dict[tuple[str, str], list[Entry]] = {}
         self._wide: list[Entry] = []                       # link parts and networks
         for entry in self.entries:
+            self._known.setdefault(entry.key, entry)
+        for entry in self.active:                          # an unticked entry has no effect at all
             self._exact.setdefault(entry.key, []).append(entry)
             if (entry.kind == "url" and entry.below) or (entry.kind == "ip" and "/" in entry.value):
                 self._wide.append(entry)
@@ -288,12 +312,13 @@ class IndicatorLists:
         return [e for e in self.entries if e.classification == classification]
 
     def get(self, kind: str, value: str) -> Entry | None:
-        return next(iter(self._exact.get((kind, value), [])), None)
+        """The entry of exactly this indicator, ticked or not."""
+        return self._known.get((kind, value))
 
     def classify(self, ioc_type: str, value: str) -> Match:
-        """Whitelist, blacklist or neutral for an indicator (``ioc_type`` as in a scan)."""
+        """Whitelisted, blacklisted or neutral (``ioc_type`` as in a scan); only active entries count."""
         kind = _KIND_OF_IOC.get(ioc_type)
-        if not self.entries or kind is None or not value:
+        if not self.active or kind is None or not value:
             return _NO_MATCH
         if kind in ("hash", "filename"):
             value = value.lower()
@@ -320,9 +345,9 @@ class IndicatorLists:
         return Match(best.classification, best, beaten)
 
     def related(self, entry: Entry) -> list[Entry]:
-        """Entries of the other list that cover the same indicators, partly or completely."""
+        """Active entries of the other list that cover the same indicators, partly or completely."""
         out = []
-        for other in self.entries:
+        for other in self.active:
             if other.classification == entry.classification or other.key == entry.key:
                 continue
             if other.match(entry.kind, entry.value) or entry.match(other.kind, other.value):
@@ -344,8 +369,10 @@ def load_lists() -> IndicatorLists:
         stored = {}
     entries: dict[tuple[str, str], Entry] = {}
     rows = stored.get("entries") if isinstance(stored, dict) else None
+    # version 1 had no tick boxes: every whitelist entry was trusted, and stays so
+    always_trusted = isinstance(stored, dict) and stored.get("version") == 1
     for row in rows if isinstance(rows, list) else ():
-        entry = _entry_from(row)
+        entry = _entry_from(row, always_trusted)
         if entry is None:
             logger.warning("A whitelist / blacklist entry was left out because it is not valid: %s", str(row)[:200])
             continue
@@ -355,7 +382,7 @@ def load_lists() -> IndicatorLists:
     return IndicatorLists(list(entries.values()))
 
 
-def _entry_from(row: Any) -> Entry | None:
+def _entry_from(row: Any, always_trusted: bool = False) -> Entry | None:
     if not isinstance(row, dict) or row.get("classification") not in (WHITELIST, BLACKLIST):
         return None
     try:
@@ -363,22 +390,23 @@ def _entry_from(row: Any) -> Entry | None:
     except ListError:
         return None
     return Entry(str(row["kind"]), value, row["classification"], row.get("below") is True,
-                 str(row.get("note") or "")[:300], str(row.get("added") or ""))
+                 str(row.get("note") or "")[:300], str(row.get("added") or ""),
+                 row["classification"] == WHITELIST and (always_trusted or row.get("checked") is True))
 
 
 def _save(lists: IndicatorLists) -> IndicatorLists:
     path = lists_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps({"version": 1, "entries": [
+    tmp.write_text(json.dumps({"version": 2, "entries": [
         {"kind": e.kind, "value": e.value, "classification": e.classification, "below": e.below, "note": e.note,
-         "added": e.added} for e in lists.entries]}, indent=2, ensure_ascii=False), encoding="utf-8")
+         "added": e.added, "checked": e.checked} for e in lists.entries]}, indent=2, ensure_ascii=False), encoding="utf-8")
     os.replace(tmp, path)
     return lists
 
 
 def make_entry(kind: str, value: str, classification: str, below: bool = False, note: str = "") -> Entry:
-    """A checked entry.  Raises :class:`ListError`."""
+    """An entry with a valid value; on the whitelist it is not ticked yet.  Raises :class:`ListError`."""
     if classification not in (WHITELIST, BLACKLIST):
         raise ListError("Choose Whitelist or Blacklist.")
     return Entry(kind, clean_value(kind, value), classification, below and kind in ("domain", "url"),
@@ -386,17 +414,18 @@ def make_entry(kind: str, value: str, classification: str, below: bool = False, 
 
 
 def add_entry(entry: Entry, replace_other: bool = False) -> IndicatorLists:
-    """Add an entry and store the lists.
+    """Add an entry and store the lists.  A blacklist entry is active at once, a whitelist entry after ticking it.
 
     Raises :class:`DuplicateError` if it is already on this list and
-    :class:`ConflictError` if it is on the other one (``replace_other`` moves it).
+    :class:`ConflictError` if it is on the other one (``replace_other`` takes it from there).
+    An unticked whitelist entry has no effect, so it never stops an entry of the blacklist.
     """
     lists = load_lists()
     known = lists.get(*entry.key)
     if known is not None:
         if known.classification == entry.classification:
             raise DuplicateError(f"{entry.value} is already on the {entry.classification}.")
-        if not replace_other:
+        if known.active and not replace_other:
             raise ConflictError(f"{entry.value} is on the {known.classification}.", known)
     result = _save(IndicatorLists([e for e in lists.entries if e.key != entry.key] + [entry]))
     if known is not None:
@@ -404,12 +433,16 @@ def add_entry(entry: Entry, replace_other: bool = False) -> IndicatorLists:
                      f"{entry.kind} {entry.value}: {known.classification} -> {entry.classification}")
     else:
         audit.record("Whitelist / blacklist", f"{entry.kind} {entry.value} added to the {entry.classification}"
+                     + (", not ticked" if entry.classification == WHITELIST else "")
                      + (f" ({entry.scope()})" if entry.scope() != "only this" else ""))
     return result
 
 
 def change_entry(old: Entry, new: Entry) -> IndicatorLists:
-    """Replace an entry by its edited form (which must not collide with a third one)."""
+    """Replace an entry by its edited form (which must not collide with a third one).
+
+    A whitelist entry that now means something else has to be ticked again.
+    """
     lists = load_lists()
     if new.key != old.key:
         known = lists.get(*new.key)
@@ -417,30 +450,51 @@ def change_entry(old: Entry, new: Entry) -> IndicatorLists:
             raise DuplicateError(f"{new.value} is already on the {known.classification}.")
     if old.key not in {e.key for e in lists.entries}:
         raise ListError(f"{old.value} is no longer on a list.")
-    result = _save(IndicatorLists([replace(new, added=old.added) if e.key == old.key else e for e in lists.entries]))
+    same = (new.key, new.below, new.classification) == (old.key, old.below, old.classification)
+    new = replace(new, added=old.added, checked=old.checked and same)
+    result = _save(IndicatorLists([new if e.key == old.key else e for e in lists.entries]))
     audit.record("Whitelist / blacklist", f"{old.kind} {old.value} ({old.classification}, {old.scope()}) changed to "
                                           f"{new.kind} {new.value} ({new.classification}, {new.scope()})")
     return result
 
 
 def remove_entry(entry: Entry) -> IndicatorLists:
-    """Make an indicator neutral again."""
+    """Take an entry off its list; the indicator is neutral again."""
     lists = load_lists()
     result = _save(IndicatorLists([e for e in lists.entries if e.key != entry.key]))
     audit.record("Whitelist / blacklist", f"{entry.kind} {entry.value} removed from the {entry.classification}")
     return result
 
 
-def set_classification(ioc_type: str, value: str, classification: str) -> IndicatorLists:
-    """Classify an indicator of a scan ("neutral" takes it off its list)."""
-    kind = _KIND_OF_IOC.get(ioc_type, ioc_type)
-    value = clean_value(kind, value)
-    known = load_lists().get(kind, value)
-    if known is not None and known.classification == classification:
-        return load_lists()
-    if classification == NEUTRAL:
-        return remove_entry(known) if known is not None else load_lists()
-    entry = make_entry(kind, value, classification)
-    if known is not None:
-        entry = replace(entry, below=known.below, note=known.note)
-    return add_entry(entry, replace_other=True)
+def save_selection(ticked: dict[tuple[str, str], bool], new: list[Entry] | None = None) -> IndicatorLists:
+    """Store the tick boxes of the whitelist: only ticked entries are whitelisted.
+
+    *ticked* holds the changed boxes.  *new* are ticked indicators of the open scan that are not
+    in the list yet; they are added.  Raises :class:`ConflictError` if one is on the blacklist.
+    """
+    lists = load_lists()
+    added = []
+    for entry in new or ():
+        known = lists.get(*entry.key)
+        if known is None:
+            added.append(replace(entry, classification=WHITELIST, checked=True))
+        elif known.classification == BLACKLIST:
+            raise ConflictError(f"{entry.value} is on the blacklist. Remove it there first.", known)
+        else:
+            ticked = {**ticked, entry.key: True}
+    entries: list[Entry] = []
+    on, off = [e.value for e in added], list[str]()
+    for entry in lists.entries:
+        wanted = ticked.get(entry.key, entry.checked)
+        if entry.classification == WHITELIST and wanted != entry.checked:
+            (on if wanted else off).append(entry.value)
+            entry = replace(entry, checked=wanted)
+        entries.append(entry)
+    if not on and not off:
+        return lists
+    result = _save(IndicatorLists(entries + added))
+    for values, text in ((on, "whitelisted"), (off, "no longer whitelisted")):
+        if values:
+            more = f" and {len(values) - 20} more" if len(values) > 20 else ""
+            audit.record("Whitelist / blacklist", f"{text}: {', '.join(values[:20])}{more}")
+    return result

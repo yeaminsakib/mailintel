@@ -17,7 +17,7 @@ from dataclasses import replace
 from typing import Any
 
 from PyQt6.QtCore import Qt, pyqtSignal
-from PyQt6.QtGui import QWheelEvent
+from PyQt6.QtGui import QShowEvent, QWheelEvent
 from PyQt6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
@@ -72,9 +72,7 @@ from core.detection.config import (
 )
 from core.detection.lists import (
     BLACKLIST,
-    CLASSIFICATIONS,
     KINDS,
-    NEUTRAL,
     WHITELIST,
     ConflictError,
     Entry,
@@ -82,10 +80,12 @@ from core.detection.lists import (
     add_entry,
     broad_warning,
     change_entry,
+    entry_key,
     guess_kind,
     load_lists,
     make_entry,
     remove_entry,
+    save_selection,
 )
 from core.detection.matching import NUMBER_OPERATORS, TEXT_OPERATORS
 from core.scoring.rules import load_rules
@@ -780,34 +780,31 @@ class CustomRulesView(QWidget):
 # ---------------------------------------------------------------------------
 
 class EntryDialog(QDialog):
-    """Change one entry, or move it to the other list."""
+    """Change one entry of the whitelist or the blacklist."""
 
     def __init__(self, parent: QWidget | None, entry: Entry) -> None:
         super().__init__(parent)
         self.setStyleSheet("QDialog { background: #1a1d24; }")
-        self.setWindowTitle("Change entry")
+        self.setWindowTitle(f"Edit {entry.classification} entry")
         self.resize(560, 260)
         self.entry = entry
-        self.result_entry: Entry | None = None            # None with accept() = make it neutral
+        self.result_entry: Entry | None = None
         box = QVBoxLayout(self)
         grid = QGridLayout()
         self.kind = Combo([(text, key) for key, text in KINDS.items()])
         self.kind.select(entry.kind)
         self.value = field("", entry.value)
-        self.classification = Combo([(text, key) for key, text in CLASSIFICATIONS.items()])
-        self.classification.select(entry.classification)
         self.below = QCheckBox("Also subdomains / pages below it")
         self.below.setStyleSheet(_CHECK)
         self.below.setChecked(entry.below)
         self.kind.currentIndexChanged.connect(self._kind_changed)
         self.note_field = field("Note (optional)", entry.note)
         for row, (text, widget) in enumerate((("Type", self.kind), ("Indicator", self.value),
-                                              ("Classification", self.classification), ("", self.below),
-                                              ("Note", self.note_field))):
+                                              ("", self.below), ("Note", self.note_field))):
             grid.addWidget(label(text, _SMALL, False), row, 0)
             grid.addWidget(widget, row, 1)
         box.addLayout(grid)
-        self.note = label("", "")
+        self.note = label("If you change the indicator, you have to tick it again." if entry.checked else "", _SMALL)
         box.addWidget(self.note)
         row_box = QHBoxLayout()
         row_box.addStretch()
@@ -821,16 +818,10 @@ class EntryDialog(QDialog):
 
     def save(self) -> None:
         try:
-            if self.classification.currentData() == NEUTRAL:
-                remove_entry(self.entry)
-            else:
-                new = make_entry(self.kind.currentData(), self.value.text(), self.classification.currentData(),
-                                 self.below.isChecked(), self.note_field.text())
-                warning = broad_warning(new) if broad_warning(new) != broad_warning(self.entry) else ""
-                if warning and not confirm(self, "Trust this much?", warning + "\n\nSave it anyway?"):
-                    return
-                change_entry(self.entry, new)
-                self.result_entry = new
+            new = make_entry(self.kind.currentData(), self.value.text(), self.entry.classification,
+                             self.below.isChecked(), self.note_field.text())
+            change_entry(self.entry, new)
+            self.result_entry = new
         except (ListError, OSError) as exc:
             say(self.note, str(exc), BAD)
             return
@@ -838,28 +829,32 @@ class EntryDialog(QDialog):
 
 
 def confirm(parent: QWidget, title: str, text: str) -> bool:
+    text = text.replace("<", "‹")                         # values from a mail are never read as HTML
     return QMessageBox.question(parent, title, text) == QMessageBox.StandardButton.Yes
 
 
 class ListView(QWidget):
-    """The whitelist or the blacklist."""
+    """What both list screens share: the form, the search and the table.
 
-    def __init__(self, panel: DetectionPanel, classification: str) -> None:
+    How an entry becomes active is different and lives in the two classes below.
+    """
+
+    classification = ""
+    title = intro = add_text = ""
+    headers: list[str] = []
+    stretch = 0
+    widths: dict[int, int] = {}
+
+    def __init__(self, panel: DetectionPanel) -> None:
         super().__init__()
         self.setObjectName("contentContainer")
         self.panel = panel
-        self.classification = classification
-        black = classification == BLACKLIST
-        name = CLASSIFICATIONS[classification]
-        self.rows: list[Entry] = []
+        self.rows: list[Entry] = []                       # the lines of the table
+        self.entries: list[Entry] = []                    # everything that can be shown
         box = QVBoxLayout(self)
         box.setContentsMargins(0, 10, 0, 0)
         box.setSpacing(8)
-        frame, form = card(f"Add to {name}", (
-            "Mails that contain one of these are marked and get the points of \"Indicator on your blacklist\" "
-            "(Risk scoring)." if black else
-            "Indicators you trust. Findings about exactly this indicator give no points. Other findings in the same "
-            "mail, and reports of lookup services, still count."))
+        frame, form = card(self.title, self.intro)
         row = QHBoxLayout()
         self.kind = Combo([("Type: automatic", ""), *((text, key) for key, text in KINDS.items())], 190)
         self.kind.currentIndexChanged.connect(self._show_below)
@@ -871,7 +866,7 @@ class ListView(QWidget):
         self.note_field = field("Note (optional)")
         self.note_field.returnPressed.connect(self.add)
         row.addWidget(self.note_field, 1)
-        self.add_button = button(f"Add to {name}", PRIMARY, self.add)
+        self.add_button = button(self.add_text, PRIMARY, self.add)
         row.addWidget(self.add_button)
         form.addLayout(row)
         second = QHBoxLayout()
@@ -884,37 +879,54 @@ class ListView(QWidget):
         box.addWidget(frame)
 
         row = QHBoxLayout()
-        self.search = field(f"Search the {name.lower()}…")
-        self.search.textChanged.connect(self.fill)
+        self.search = field(f"Search the {self.classification}…")
+        self.search.textChanged.connect(self.draw)
         row.addWidget(self.search, 1)
         self.kind_filter = Combo([("All types", ""), *((text, key) for key, text in KINDS.items())], 190)
-        self.kind_filter.currentIndexChanged.connect(self.fill)
+        self.kind_filter.currentIndexChanged.connect(self.draw)
         row.addWidget(self.kind_filter)
+        self._more_filters(row)
         self.count = label("", _SMALL, False)
         row.addWidget(self.count)
-        other = CLASSIFICATIONS[WHITELIST if black else BLACKLIST]
-        for text, slot in (("Edit", self.edit_selected), (f"Move to {other}", self.move_selected),
-                           ("Remove", self.remove_selected)):
-            row.addWidget(button(text, PLAIN, slot))
+        row.addWidget(button("Edit", PLAIN, self.edit_selected))
+        row.addWidget(button("Remove", PLAIN, self.remove_selected))
         box.addLayout(row)
-        self.table = table(["INDICATOR", "TYPE", "COVERS", "NOTE", "ADDED"], 0, {1: 190, 2: 150, 3: 220, 4: 150})
-        self.table.itemDoubleClicked.connect(lambda _item: self.edit_selected())
+        self.table = table(self.headers, self.stretch, self.widths)
         box.addWidget(self.table, 1)
+        self._build_bottom(box)
         self._show_below()
+
+    # ------------------------------------------------------------------ parts that differ
+    def _more_filters(self, row: QHBoxLayout) -> None:
+        """Further filters beside the type."""
+
+    def _build_bottom(self, box: QVBoxLayout) -> None:
+        """What is below the table."""
+
+    def _passes(self, entry: Entry) -> bool:
+        return True
+
+    def _cells(self, entry: Entry) -> list[QTableWidgetItem]:
+        raise NotImplementedError
 
     # ------------------------------------------------------------------ table
     def fill(self, *_args: Any) -> None:
+        """Read the list again and show it."""
+        self.entries = list(reversed(load_lists().of(self.classification)))
+        self.draw()
+
+    def draw(self, *_args: Any) -> None:
         words, kind = self.search.text().lower().split(), self.kind_filter.currentData()
-        entries = load_lists().of(self.classification)
-        found = [e for e in reversed(entries) if kind in ("", e.kind)
+        found = [e for e in self.entries if kind in ("", e.kind) and self._passes(e)
                  and all(w in f"{e.value} {e.note}".lower() for w in words)]
         self.rows = found[:MAX_ROWS]
+        self.table.blockSignals(True)                     # filling is not ticking
         self.table.setRowCount(len(self.rows))
         for row, entry in enumerate(self.rows):
-            for column, text in enumerate((entry.value, KINDS[entry.kind], entry.scope(), entry.note,
-                                           entry.added[:16].replace("T", " "))):
-                self.table.setItem(row, column, cell(text, "" if column == 0 else "#94a3b8"))
-        self.count.setText(f"{len(self.rows)} of {len(entries)} shown")
+            for column, item in enumerate(self._cells(entry)):
+                self.table.setItem(row, column, item)
+        self.table.blockSignals(False)
+        self.count.setText(f"{len(self.rows)} of {len(self.entries)} shown")
 
     def selected(self) -> Entry | None:
         row = self.table.currentRow()
@@ -930,17 +942,25 @@ class ListView(QWidget):
     def _show_below(self, *_args: Any) -> None:
         self.below.setVisible(self._kind() in ("domain", "url"))
 
+    def open_for(self, kind: str, value: str) -> None:
+        """Show one indicator: its line if there is one, else the form with its value."""
+        self.kind_filter.select("")
+        known = any(e.key == (kind, value) for e in self.entries)
+        self.search.setText(value if known else "")
+        self.kind.select("" if known else kind)
+        self.value.setText("" if known else value)
+        say(self.status, "", MUTED)
+
     def add(self) -> None:
-        kind = self._kind()
         try:
-            entry = make_entry(kind, self.value.text(), self.classification, self.below.isChecked(),
+            entry = make_entry(self._kind(), self.value.text(), self.classification, self.below.isChecked(),
                                self.note_field.text())
-            if not self._save(entry):
+            if not self._store(entry):
                 return
         except (ListError, OSError) as exc:
             say(self.status, str(exc), BAD)
             return
-        text, color = f"✓ {entry.value} is on the {self.classification}.", OK
+        text, color = self._added(entry), OK
         related = load_lists().related(entry)
         if related:
             text += (f" Note: the {related[0].classification} has {related[0].value}. "
@@ -952,51 +972,227 @@ class ListView(QWidget):
         say(self.status, text, color)
         self.panel.lists_changed()
 
-    def _save(self, entry: Entry) -> bool:
-        """Store a new entry; asks before it trusts a lot or takes one from the other list."""
-        known = load_lists().get(*entry.key)
-        warning = broad_warning(entry) if known is None or known.classification != entry.classification else ""
-        if warning and not confirm(self, "Trust this much?", warning + "\n\nAdd it anyway?"):
-            return False
+    def _added(self, entry: Entry) -> str:
+        raise NotImplementedError
+
+    def _store(self, entry: Entry) -> bool:
+        """Store a new entry; asks before it takes one from the other list."""
         try:
             add_entry(entry)
         except ConflictError as exc:
-            if not confirm(self, "On the other list", f"{exc}\n\nMove it to the {entry.classification}?"):
+            if not confirm(self, "On the other list", f"{exc}\n\n{self._move_question(entry)}"):
                 return False
             add_entry(entry, replace_other=True)
         return True
 
-    def edit_selected(self) -> None:
-        entry = self.selected()
-        if entry is not None and EntryDialog(self, entry).exec():
-            say(self.status, "✓ Saved.", OK)
-            self.panel.lists_changed()
+    def _move_question(self, entry: Entry) -> str:
+        raise NotImplementedError
 
-    def move_selected(self) -> None:
+    def edit_selected(self) -> None:
         entry = self.selected()
         if entry is None:
             return
-        moved = replace(entry, classification=WHITELIST if entry.classification == BLACKLIST else BLACKLIST)
-        warning = broad_warning(moved)
-        if warning and not confirm(self, "Trust this much?", warning + "\n\nMove it anyway?"):
-            return
-        self._change(lambda: add_entry(moved, replace_other=True), f"✓ {entry.value} is now on the "
-                                                                   f"{moved.classification}.")
+        dialog = EntryDialog(self, entry)
+        if dialog.exec():
+            self.edited(entry, dialog.result_entry or entry)
+
+    def edited(self, _old: Entry, _new: Entry) -> None:
+        say(self.status, "✓ Saved.", OK)
+        self.panel.lists_changed()
 
     def remove_selected(self) -> None:
         entry = self.selected()
-        if entry is not None and confirm(self, "Remove entry", f"Take {entry.value} off the {entry.classification}? "
-                                                               "It becomes neutral."):
-            self._change(lambda: remove_entry(entry), f"✓ {entry.value} is neutral again.")
-
-    def _change(self, action: Callable[[], Any], text: str) -> None:
+        if entry is None or not confirm(self, "Remove entry", f"Remove {entry.value} from the {entry.classification}?"):
+            return
         try:
-            action()
+            remove_entry(entry)
         except (ListError, OSError) as exc:
             say(self.status, str(exc), BAD)
             return
-        say(self.status, text, OK)
+        say(self.status, f"✓ {entry.value} was removed from the {entry.classification}.", OK)
         self.panel.lists_changed()
+
+
+class BlacklistView(ListView):
+    """Manual entries only: what is submitted with "Add to Blacklist" is active at once."""
+
+    classification = BLACKLIST
+    title = add_text = "Add to Blacklist"
+    intro = ("Enter one indicator and press Add to Blacklist; it is active at once. Nothing found in a scan is ever added "
+             "by itself. Mails that contain the indicator are marked and get the points of \"Indicator on your "
+             "blacklist\" (Risk scoring).")
+    headers = ["INDICATOR", "TYPE", "COVERS", "NOTE", "DATE ADDED", "STATUS"]
+    widths = {1: 180, 2: 150, 3: 200, 4: 150, 5: 110}
+
+    def __init__(self, panel: DetectionPanel) -> None:
+        super().__init__(panel)
+        self.table.itemDoubleClicked.connect(lambda _item: self.edit_selected())
+
+    def _cells(self, entry: Entry) -> list[QTableWidgetItem]:
+        grey = "#94a3b8"
+        return [cell(entry.value), cell(KINDS[entry.kind], grey), cell(entry.scope(), grey), cell(entry.note, grey),
+                cell(entry.added[:16].replace("T", " "), grey), cell("Active", "#ef4444")]
+
+    def _added(self, entry: Entry) -> str:
+        return f"✓ {entry.value} is blacklisted."
+
+    def _move_question(self, entry: Entry) -> str:
+        return "Blacklist it instead? It is then no longer trusted."
+
+
+class WhitelistView(ListView):
+    """A list with tick boxes: only ticked entries are trusted, and only after Save Changes.
+
+    The list holds the user's own entries and, below them, the indicators of the open scan.  An
+    indicator of the scan is stored only when the user ticks it and saves.
+    """
+
+    classification = WHITELIST
+    title = "Add an entry to the list"
+    add_text = "Add Entry"
+    intro = ("A new entry is not trusted yet. Tick it in the list and press Save Changes: only ticked entries are "
+             "whitelisted. Everything else is checked as usual.")
+    headers = ["", "INDICATOR", "TYPE", "COVERS", "NOTE", "STATUS"]
+    stretch = 1
+    widths = {0: 46, 2: 180, 3: 150, 4: 200, 5: 150}
+
+    def __init__(self, panel: DetectionPanel) -> None:
+        self.pending: dict[tuple[str, str], bool] = {}    # boxes that were changed and not saved yet
+        self.reported: set[tuple[str, str]] = set()       # known as malicious by a lookup service
+        self.own: set[tuple[str, str]] = set()            # stored entries (the others are from the scan)
+        super().__init__(panel)
+        self.table.itemChanged.connect(self._ticked)
+
+    def _more_filters(self, row: QHBoxLayout) -> None:
+        self.show_filter = Combo([("Show: all", ""), ("Whitelisted", "on"), ("Not whitelisted", "off"),
+                                  ("My entries", "own"), ("From the open scan", "scan")], 170)
+        self.show_filter.currentIndexChanged.connect(self.draw)
+        row.addWidget(self.show_filter)
+
+    def _build_bottom(self, box: QVBoxLayout) -> None:
+        row = QHBoxLayout()
+        self.save_button = button("Save Changes", PRIMARY, self.save)
+        row.addWidget(self.save_button)
+        row.addWidget(button("Select shown", PLAIN, lambda: self.tick_shown(True)))
+        row.addWidget(button("Deselect shown", PLAIN, lambda: self.tick_shown(False)))
+        self.selection_note = label("", "")
+        row.addWidget(self.selection_note, 1)
+        box.addLayout(row)
+
+    def showEvent(self, event: QShowEvent | None) -> None:  # noqa: N802 - Qt name
+        super().showEvent(event)
+        self.fill()                                       # the open scan may be another one now
+
+    def open_for(self, kind: str, value: str) -> None:
+        self.show_filter.select("")
+        super().open_for(kind, value)
+
+    # ------------------------------------------------------------------ table
+    def fill(self, *_args: Any) -> None:
+        lists = load_lists()
+        self.entries = list(reversed(lists.of(WHITELIST)))
+        self.own = {e.key for e in self.entries}
+        self.reported = set()
+        seen = set(self.own)
+        for ioc_type, value, reported in self.panel.scan_indicators():
+            key = entry_key(ioc_type, value)
+            if key is None:
+                continue
+            if reported:
+                self.reported.add(key)
+            if key not in seen and lists.get(*key) is None:
+                seen.add(key)
+                self.entries.append(Entry(*key, WHITELIST, note="from the open scan"))
+        saved = {e.key: e.checked for e in self.entries}
+        self.pending = {key: on for key, on in self.pending.items() if key in saved and saved[key] != on}
+        self.draw()
+        self._show_pending()
+
+    def is_ticked(self, entry: Entry) -> bool:
+        return self.pending.get(entry.key, entry.checked)
+
+    def _passes(self, entry: Entry) -> bool:
+        wanted = self.show_filter.currentData()
+        return {"on": entry.checked, "off": not entry.checked, "own": entry.key in self.own,
+                "scan": entry.key not in self.own}.get(wanted, True)
+
+    def _cells(self, entry: Entry) -> list[QTableWidgetItem]:
+        grey = "#94a3b8"
+        return [cell("", checked=self.is_ticked(entry)), cell(entry.value), cell(KINDS[entry.kind], grey),
+                cell(entry.scope(), grey), cell(entry.note, grey), self._status_cell(entry)]
+
+    def _status_cell(self, entry: Entry) -> QTableWidgetItem:
+        if entry.key in self.pending:
+            return cell("Not saved yet", "#f59e0b")
+        return cell("Whitelisted", "#10b981") if entry.checked else cell("Not whitelisted", "#64748b")
+
+    # ------------------------------------------------------------------ ticking and saving
+    def _ticked(self, item: QTableWidgetItem) -> None:
+        if item.column() == 0 and item.row() < len(self.rows):
+            self.tick(self.rows[item.row()], item.checkState() == Qt.CheckState.Checked)
+            self.table.blockSignals(True)
+            self.table.setItem(item.row(), 5, self._status_cell(self.rows[item.row()]))
+            self.table.blockSignals(False)
+
+    def tick(self, entry: Entry, on: bool) -> None:
+        """Change a box on the screen; nothing is trusted before Save Changes."""
+        if on == entry.checked:
+            self.pending.pop(entry.key, None)
+        else:
+            self.pending[entry.key] = on
+        self._show_pending()
+
+    def tick_shown(self, on: bool) -> None:
+        for entry in self.rows:
+            self.tick(entry, on)
+        self.draw()
+
+    def _show_pending(self) -> None:
+        count = len(self.pending)
+        say(self.selection_note, f"{count} change(s) not saved yet. Press Save Changes to use them." if count else "", WARN)
+
+    def save(self) -> bool:
+        """Store the boxes: ticked entries are whitelisted, all others are not."""
+        changed = [e for e in self.entries if e.key in self.pending]
+        turned_on = [e for e in changed if self.pending[e.key]]
+        doubts = [f"{e.value}: a lookup service reported it as malicious. Its report keeps counting."
+                  for e in turned_on if e.key in self.reported]
+        doubts += [f"{e.value}: {warning}" for e in turned_on if (warning := broad_warning(e))]
+        if doubts:
+            more = f"\n\n… and {len(doubts) - 6} more" if len(doubts) > 6 else ""
+            if not confirm(self, "Trust these?", "\n\n".join(doubts[:6]) + more + "\n\nWhitelist the ticked entries?"):
+                return False
+        try:
+            new = [make_entry(e.kind, e.value, WHITELIST, note="from a scan") for e in turned_on if e.key not in self.own]
+            save_selection({e.key: self.pending[e.key] for e in changed if e.key in self.own}, new)
+        except (ListError, OSError) as exc:
+            say(self.selection_note, f"Not saved: {exc}", BAD)
+            return False
+        self.pending.clear()
+        self.panel.lists_changed()
+        say(self.selection_note, f"✓ Saved. {sum(e.checked for e in self.entries)} entries are whitelisted.", OK)
+        return True
+
+    # ------------------------------------------------------------------ entries
+    def selected(self) -> Entry | None:
+        entry = super().selected()
+        if entry is not None and entry.key not in self.own:
+            say(self.status, "This indicator comes from the open scan. Tick it and save to keep it in your list.", WARN)
+            return None
+        return entry
+
+    def _added(self, entry: Entry) -> str:
+        warning = broad_warning(entry)
+        return f"✓ {entry.value} is in the list. Tick it and press Save Changes to trust it." + \
+            (f" Careful: {warning}" if warning else "")
+
+    def _move_question(self, entry: Entry) -> str:
+        return "Take it off the blacklist and put it in this list? It is not trusted until you tick it."
+
+    def edited(self, old: Entry, new: Entry) -> None:
+        super().edited(old, new)
+        if old.checked and (old.key, old.below) != (new.key, new.below):
+            say(self.status, f"✓ Saved. {new.value} is not whitelisted until you tick it again.", WARN)
 
 
 # ---------------------------------------------------------------------------
@@ -1031,7 +1227,8 @@ class ConfigurationView(QWidget):
         self.policy = Combo([(text, key) for key, text in WHITELIST_POLICIES.items()], 320)
         self.policy.currentIndexChanged.connect(self._edited)
         form.addWidget(self.policy)
-        form.addWidget(label("In both cases lookup reports (VirusTotal, abuse.ch, …) count. If an indicator matches an "
+        form.addWidget(label("Only ticked and saved entries of the Whitelist tab do this. Lookup reports (VirusTotal, abuse.ch, …) "
+                             "always count, and so do attack signs inside a link of a trusted site. If an indicator matches an "
                              "entry on both lists, the more exact entry decides: a link before its domain, a domain "
                              "before its parent domain, a single IP before a network.", _SMALL))
         box.addWidget(frame)
@@ -1127,6 +1324,8 @@ class DetectionPanel(QWidget):
         self.setObjectName("contentContainer")
         self.saved_config = load_config()
         self.draft = self.saved_config                # what is on the screen
+        #: indicators of the open scan: (type, value, reported as malicious by a lookup); set by the Dashboard
+        self.scan_indicators: Callable[[], list[tuple[str, str, bool]]] = list
 
         box = QVBoxLayout(self)
         box.setContentsMargins(0, 8, 0, 0)
@@ -1137,8 +1336,8 @@ class DetectionPanel(QWidget):
         self.rules_view = RulesView(self, False)
         self.advanced_view = RulesView(self, True)
         self.custom_view = CustomRulesView(self)
-        self.white_view = ListView(self, WHITELIST)
-        self.black_view = ListView(self, BLACKLIST)
+        self.white_view = WhitelistView(self)
+        self.black_view = BlacklistView(self)
         self.configuration = ConfigurationView(self, files)
         for view, name in ((self.rules_view, "Rules"), (self.advanced_view, "Advanced rules"),
                            (self.custom_view, "Custom rules"), (self.white_view, "Whitelist"),
@@ -1243,6 +1442,20 @@ class DetectionPanel(QWidget):
         self.draft = replace(self.draft, custom=rules)
         self.saved.emit()
         return ""
+
+    def open_whitelist(self, ioc_type: str, value: str) -> None:
+        """Show an indicator in the whitelist.  It is neither ticked nor saved here."""
+        self._open_list(self.white_view, ioc_type, value)
+
+    def open_blacklist(self, ioc_type: str, value: str) -> None:
+        """Put an indicator in the form of the blacklist.  Only "Add to Blacklist" stores it."""
+        self._open_list(self.black_view, ioc_type, value)
+
+    def _open_list(self, view: ListView, ioc_type: str, value: str) -> None:
+        self.tabs.setCurrentWidget(view)
+        view.fill()
+        kind, stored = entry_key(ioc_type, value) or ("", value)
+        view.open_for(kind, stored)
 
     def lists_changed(self) -> None:
         self.white_view.fill()

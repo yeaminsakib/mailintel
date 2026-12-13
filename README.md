@@ -7,12 +7,13 @@
 
 **MailIntel** builds an **IOC database from e-mail** and helps you analyse it. Point it at a spam or junk folder of `.eml` files: it extracts every indicator (IPs, domains, URLs, e-mail addresses, attachment hashes) with where it was found, saves the scan as CSV files, and lets you investigate the indicators: which mails share them, where the sending servers are, what threat-intelligence services say about them, and what every mail header shows. It is a triage and investigation tool, not a phishing classifier.
 
-**No database.** Every scan is saved as two plain CSV files in a central folder, with the same date-time stamp:
+**No database server.** Every scan is saved as two plain CSV files in a central folder, with the same date-time stamp:
 
 ```
 scan_data/
 ├── mail/mails_2026-11-28_19-45-03.csv   # one row per mail: header fields, full header data, full body
-└── ioc/iocs_2026-11-28_19-45-03.csv     # one row per indicator: type, value, where found, which mail
+├── ioc/iocs_2026-11-28_19-45-03.csv     # one row per indicator: type, value, where found, which mail
+└── lookups/ip_lookups.csv                # one row per IP and service: earlier online lookups, used again
 ```
 
 The Graph page draws from the mail + IOC file you pick. Delete old files whenever you like; nothing else depends on them. Cells that start like a spreadsheet formula (`=`, `+`, `-`, `@`) get a leading `'`, so opening a file in Excel never runs mail content as a formula.
@@ -82,7 +83,8 @@ mailintel scan ./tests/fixtures
 #    The scan is saved as scan_data/mail/mails_<date-time>.csv + scan_data/ioc/iocs_<date-time>.csv
 #    (--no-save: do not save; --data-dir PATH: another central folder)
 
-# 2. Scan and run live threat intelligence lookups on the indicators
+# 2. Scan and run threat intelligence lookups on the indicators (IPs already in
+#    scan_data/lookups/ip_lookups.csv are not asked online again)
 mailintel scan ./tests/fixtures --enrich
 
 # 3. Measure IOC extraction accuracy on the hand-written benchmark (see "Evaluation")
@@ -130,13 +132,13 @@ python main.py
 ### Dashboard Capabilities:
 - **Dash View**: KPI cards for the current scan, the IOC table with IOC risk and mail risk (HIGH / MEDIUM / LOW), and the full mail an indicator came from. **Clean All** clears the screen (the saved CSV files stay).
 - **Graph View**: pick a saved **Mail file** and **IOC file** (each list shows every saved file, newest first, and ends with **Browse...** to open a file from anywhere; the IOC file with the same time stamp as the mail file is chosen for you). Then Sending IP / domain → recipients with mail counts, or **Campaigns → what they share**: which mails belong together and why, with a short written summary in the side panel.
-- **Intel View (IP Intelligence)**: every IP of the current scan or of any saved IOC file, with where it was found (sending server / relay / body) and in how many mails. **Real?** tells public internet addresses from private, reserved and documentation ranges, and after a lookup flags Tor exits, VPNs / proxies and cloud hosting. **Analyse** looks the real IPs up at the ticked services: location and network (ipwho.is without a key, IPinfo with a token), open ports / tags / CVEs (Shodan InternetDB, no key), and with API keys AbuseIPDB, VirusTotal and AlienVault OTX. Private and reserved IPs are never sent anywhere. Right-click a looked-up IP (or use the button in its details) and choose **Show location on map**: a map drawn from OpenStreetMap tiles opens with a pin, zoom buttons and links to OpenStreetMap and Google Maps; only the map position is sent, never the IP. The other tabs show the services' status and the observed MITRE ATT&CK techniques.
+- **Intel View (IP Intelligence)**: every IP of the current scan or of any saved IOC file, with where it was found (sending server / relay / body) and in how many mails. **Real?** tells public internet addresses from private, reserved and documentation ranges, and after a lookup flags Tor exits, VPNs / proxies and cloud hosting. **Analyse** looks the real IPs up at the ticked services: location and network (ipwho.is without a key, IPinfo with a token), open ports / tags / CVEs (Shodan InternetDB, no key), and with API keys AbuseIPDB, VirusTotal and AlienVault OTX. Every answer is saved in `scan_data/lookups/ip_lookups.csv`: an IP that was looked up before is shown from this file at once, also after a restart, and costs no API quota. The details show the date of the lookup; **Ask online again** renews it. Private and reserved IPs are never sent anywhere. Right-click a looked-up IP (or use the button in its details) and choose **Show location on map**: a map drawn from OpenStreetMap tiles opens with a pin, zoom buttons and links to OpenStreetMap and Google Maps; only the map position is sent, never the IP. The other tabs show the services' status and the observed MITRE ATT&CK techniques.
 - **Config View**: four tabs.
   - *API keys*: one card per service (VirusTotal, AbuseIPDB, AlienVault OTX, abuse.ch, IPinfo) with what it gives, the free plan, step-by-step how to get the key and links to the sign-up and key pages; Save, Test and Remove per key. Keys are kept in the OS keyring only. The keyless services (ipwho.is, Shodan InternetDB, RDAP) can be tested too.
   - *Settings*: dark or light mode (applied at once), read subfolders, size limit for mail files, save scans as CSV, folder for saved scans, and how long to wait for an online service. Saved in `~/.mailintel/settings.json`.
   - *Risk scoring*: one row per finding with a switch, your points and the default; the Low / Medium / High ranges; Save Changes and Reset to Default. The rules are used by every page and by the command line, and are kept per user account in `~/.mailintel/scoring_rules.json`. Findings that were detected but never scored before (header checks, OTX, abuse.ch, Shodan, Tor / VPN, ...) are listed too and are off until you tick them.
   - *Detection rules*: which rules run, with what options, plus your own rules and lists (see below).
-- **Detection results**: the mail view lists every rule that matched, what it found, and whether it gives points. Right-click an indicator (Dash or Intel) and choose **Classification** to put it on your whitelist or blacklist.
+- **Detection results**: the mail view lists every rule that matched, what it found, and whether it gives points. Right-click an indicator (Dash or Intel) to find it in the whitelist or to open the blacklist form with its value.
 
 ---
 
@@ -149,7 +151,9 @@ mail -> rules that are on -> findings -> whitelist / blacklist -> points (Risk s
 - **Rules** and **Advanced rules**: 104 rules in 11 categories: sender, subject, links, QR codes, files, online lookups, headers, mail content, web attack code in links (SQL injection, XSS, SSRF, ...), commands and scripts (PowerShell, LOLBins, persistence, ...) and hiding tricks (base64, HTML smuggling, ...). Each has an on/off switch, a severity and its own options; most lists end with **Other** for your own entry. Switching a rule off means it is not looked for at all.
 - **A finding is not a score.** New rules only report. Tick them in *Risk scoring* if they should give points.
 - **Custom rules**: one or more conditions (link, domain, IP, subject, text, any header, attachment, file hash, QR code, number of links, ...) joined with AND / OR; contains, does not contain, exact, starts / ends with, `*` `?` pattern, regular expression, at least / at most. Rules are data, never program code, and regular expressions run in linear time, so a bad pattern cannot freeze a scan.
-- **Whitelist / Blacklist**: domain, link, IP or network, file hash, e-mail address, QR content, file name. One indicator can be on one list only. If several entries fit, the most exact one decides (link > domain > parent domain; single IP > network). A whitelisted indicator stays visible but gives no points; other findings of the mail, and reports of lookup services, still count.
+- **Whitelist** = a list with tick boxes. It holds the entries you add and the indicators of the open scan. Adding an entry trusts nothing: only entries you **tick and save** are whitelisted; untick and save to end the trust.
+- **Blacklist** = manual entry only. Type an indicator and press **Add to Blacklist**; it is active at once. Nothing found in a scan is ever added by itself.
+- Both lists take domains, links, IPs or networks, file hashes, e-mail addresses, QR content and file names. One indicator can be on one list only. If several active entries fit, the most exact one decides (link > domain > parent domain; single IP > network). A whitelisted indicator stays visible but gives no points. Other findings of the mail, reports of lookup services, and attack signs inside a link of a trusted site (dangerous file, forwarding, disguised address, attack code) still count.
 - **What it cannot see**: MailIntel reads mail files. Techniques that need network logs, a sandbox or an endpoint agent (DNS tunnelling, beaconing, running malware, ...) are listed as *Not available* with what they would need.
 
 Everything is kept per user account beside the settings file (`~/.mailintel/`): `detection_rules.json`, `indicator_lists.json`, `audit_log.jsonl` (history of changes) and your own version of the rule files. QR codes are read on your computer; no mail content is sent anywhere.

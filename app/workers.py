@@ -131,8 +131,11 @@ class EnrichWorker(QThread):
         ioc_value: str,
         frequency: int = 1,
         parent: Any = None,
+        refresh: bool = True,
     ) -> None:
+        """``refresh=False``: use the saved lookups of an IP address, ask online only what is missing."""
         super().__init__(parent)
+        self._refresh = refresh
         self._ioc_id = ioc_id
         self._ioc_type = ioc_type
         self._ioc_value = ioc_value
@@ -141,13 +144,14 @@ class EnrichWorker(QThread):
     def run(self) -> None:
         try:
             from core.enrichment.manager import EnrichmentManager, lookup_fields
+            from core.enrichment.store import lookup_store
             from core.scoring.risk_score import RiskScorer
 
-            results = EnrichmentManager().enrich_ioc(
+            results = EnrichmentManager(store=lookup_store()).enrich_ioc(
                 ioc_id=self._ioc_id,
                 ioc_type=self._ioc_type,
                 ioc_value=self._ioc_value,
-                force_refresh=True,
+                force_refresh=self._refresh,
             )
             lookups = [lookup_fields(r) for r in results if r.success]
             enrichments = [{"provider": lk["provider"], "verdict": lk["verdict"], "score": lk["score"],
@@ -178,6 +182,9 @@ class EnrichWorker(QThread):
 class IpLookupWorker(QThread):
     """Look IPs up one after the other; cancellable between IPs.
 
+    Saved lookups (CSV file) are used first, so only new IPs cost API quota;
+    ``refresh=True`` asks the services again.  ``from_file`` and ``online`` count the answers.
+
     Signals
     -------
     looked_up(ip: str, results: dict)
@@ -190,8 +197,12 @@ class IpLookupWorker(QThread):
     progress: pyqtSignal = pyqtSignal(int, int, str)
     finished_all: pyqtSignal = pyqtSignal(bool)
 
-    def __init__(self, ips: list[tuple[str, str]], providers: list[str], parent: Any = None) -> None:
+    def __init__(self, ips: list[tuple[str, str]], providers: list[str], parent: Any = None,
+                 refresh: bool = False) -> None:
         super().__init__(parent)
+        self._refresh = refresh
+        self.from_file = self.online = self.failed = 0
+        self.problem = ""                     # the CSV file could not be written
         self._ips = list(ips)                 # (ip, ioc_type)
         self._providers = list(providers)
         self._cancel = False
@@ -201,17 +212,25 @@ class IpLookupWorker(QThread):
 
     def run(self) -> None:
         from core.enrichment.manager import EnrichmentManager
+        from core.enrichment.store import lookup_store
 
-        manager = EnrichmentManager(providers=self._providers)
+        store = lookup_store()
+        manager = EnrichmentManager(providers=self._providers, store=store)
         total = len(self._ips)
         for done, (ip, ioc_type) in enumerate(self._ips):
             if self._cancel:
                 break
             self.progress.emit(done, total, ip)
             try:
-                results = manager.enrich_ioc(0, ioc_type, ip, provider_names=self._providers, force_refresh=True)
+                results = manager.enrich_ioc(0, ioc_type, ip, provider_names=self._providers,
+                                             force_refresh=self._refresh)
             except Exception:  # noqa: BLE001 - the manager already turns provider errors into results
                 results = []
+            self.from_file += sum(r.cached for r in results)
+            self.online += sum(r.success and not r.cached for r in results)
+            self.failed += sum(not r.success for r in results)
             self.looked_up.emit(ip, {r.provider: r for r in results})
+        store.flush()
+        self.problem = store.problem
         self.progress.emit(total, total, "")
         self.finished_all.emit(self._cancel)

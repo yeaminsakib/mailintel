@@ -35,7 +35,7 @@ from urllib.parse import parse_qsl, unquote, urlsplit
 
 from core.ioc.normalize import domain_from_url, email_domain, normalize_url, qr_url
 
-from .catalog import QR, RULE_BY_KEY, RULES
+from .catalog import COMMANDS, EVASION, QR, RULE_BY_KEY, RULES, WEB
 from .config import CustomRule, DetectionConfig, load_config, option_items
 from .evidence import EXPECTED_TYPES, PROGRAM_TYPES, invisible_removed
 from .lists import BLACKLIST, NEUTRAL, WHITELIST, IndicatorLists, Match, load_lists
@@ -857,6 +857,9 @@ for _key, _file_test in {
 
 # -- header report ------------------------------------------------------------------
 
+#: attack signs inside a link.  Trusting a whole domain or network does not cover them, only trusting that link does:
+#: a trusted site can be used to forward to a bad one or to offer a bad file.
+_ATTACK_IN_LINK = frozenset({"url_download", "url_redirect", "url_nested", "url_obfuscation", "url_script"})
 _HEADER_RULES = ("auth_weak", "auth_missing", "message_id_missing", "message_id_mismatch", "no_received", "hop_forged",
                  "hop_time_reversed", "date_far_off")
 
@@ -983,14 +986,14 @@ class DetectionEngine:
         """Changes when the rules or lists change (results of a scan are kept per fingerprint)."""
         from_file = [option_items(o) if o.kind == "items" else self.config.number(r.key, o.key)
                      for r in RULES for o in r.options if o.from_file]
-        return json.dumps([self.config.to_dict(), [repr(e) for e in self.lists.entries], from_file], sort_keys=True)
+        return json.dumps([self.config.to_dict(), [repr(e) for e in self.lists.active], from_file], sort_keys=True)
 
     @property
     def reads_qr(self) -> bool:
         """False if no active rule needs the QR codes, so the pictures need not be searched."""
         return any(self.config.is_on(r.key) for r in RULES if r.category == QR) or \
             any(c.target == "qr" for rule in self.config.custom if rule.enabled for c in rule.conditions) or \
-            bool(self.lists.entries)
+            bool(self.lists.active)
 
     # ---------------------------------------------------------------- lists
     def classify(self, ioc_type: str, value: str) -> Match:
@@ -1015,7 +1018,12 @@ class DetectionEngine:
         if match.entry is None:
             return found
         counted = not (match.classification == WHITELIST and self.config.whitelist_policy == "trust")
-        return replace(found, classification=match.classification, counted=counted, note=match.reason())
+        note = match.reason()
+        if not counted and match.entry.kind != found.indicator_type and \
+                (found.rule in _ATTACK_IN_LINK or found.category in (WEB, COMMANDS, EVASION)):
+            counted = True
+            note += ". This sign of an attack still counts: the entry trusts the site, not this link."
+        return replace(found, classification=match.classification, counted=counted, note=note)
 
     def detect(self, mail: dict[str, Any], iocs: list[dict[str, Any]],
                attachments: list[dict[str, Any]]) -> list[Detection]:

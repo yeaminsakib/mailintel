@@ -31,6 +31,7 @@ from rich.table import Table
 from core.correlation.campaign_clustering import CampaignClusterer
 from core.detection.engine import Detection, DetectionEngine
 from core.enrichment.manager import EnrichmentManager
+from core.enrichment.store import lookup_store
 from core.ioc.defang import defang
 from core.scan import MAX_EML_BYTES, FileProblem, discover_eml_files, scan_folder
 from core.scan_csv import save_scan
@@ -189,10 +190,11 @@ def scan(
         saved = save_scan(session, data_dir, engine=engine)
         console.print(f"[green]Saved:[/green] {saved.mail_csv}\n[green]Saved:[/green] {saved.ioc_csv}")
 
-    # 3. Enrichment (optional; results are kept for this run only)
+    # 3. Enrichment (optional; saved lookups of IPs are used first)
     if enrich and iocs_list:
         console.print("[cyan]Running threat intelligence enrichment...[/cyan]")
-        manager = EnrichmentManager(session)
+        store = lookup_store(data_dir)
+        manager = EnrichmentManager(session, store=store)
         enriched_count = 0
         with Progress(
             SpinnerColumn(),
@@ -209,6 +211,9 @@ def scan(
                     pass
                 progress.update(task_enr, advance=1)
         console.print(f"[bold green]✓ Enriched {enriched_count:,} indicators across feeds.[/bold green]")
+        console.print(f"[dim]IP lookups are kept in {store.path}; a known IP is not asked online again.[/dim]")
+        if store.problem:
+            console.print(f"[yellow]{store.problem}[/yellow]")
 
     # 4. Campaign Clustering
     scorer = RiskScorer(engine=engine)
@@ -246,7 +251,7 @@ def scan(
             f"{score_res.score:.1f}",
             f"[{sev_color}]{sev}[/{sev_color}]",
             f"{freq}x",
-            {"whitelist": "[green]Whitelist[/green]", "blacklist": "[red]Blacklist[/red]"}.get(
+            {"whitelist": "[green]Whitelisted[/green]", "blacklist": "[red]Blacklisted[/red]"}.get(
                 score_res.classification, "-"),
         )
     console.print(table)

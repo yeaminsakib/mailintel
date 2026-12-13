@@ -7,11 +7,11 @@ import pytest
 from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import QMessageBox
 
-from app.detection_page import DetectionPanel, EntryDialog, ListView, RulesView
+from app.detection_page import DetectionPanel, EntryDialog, ListView, RulesView, WhitelistView
 from core import audit
 from core.detection.catalog import RULE_BY_KEY, RULES, UNAVAILABLE
 from core.detection.config import DetectionConfig, load_config
-from core.detection.lists import BLACKLIST, NEUTRAL, WHITELIST, load_lists
+from core.detection.lists import BLACKLIST, WHITELIST, load_lists, remove_entry
 from core.parser.eml_parser import parse_eml_bytes
 from core.scan import ScanSession
 
@@ -229,7 +229,73 @@ class TestLists:
         view.remove_selected()
         assert len(load_lists().entries) == 4
 
-    def test_conflict_asks_before_moving(self, panel: DetectionPanel, answer) -> None:
+    def test_blacklist_is_manual_and_has_no_tick_boxes(self, panel: DetectionPanel) -> None:
+        panel.scan_indicators = lambda: [("domain", "found-site.com", True)]
+        view = panel.black_view
+        view.fill()
+        assert view.table.rowCount() == 0                                        # findings are never listed
+        self.add(view, "evil-site.com")
+        assert load_lists().classify("domain", "evil-site.com").classification == BLACKLIST
+        cells = [view.table.item(0, c) for c in range(view.table.columnCount())]
+        assert not any(c.data(Qt.ItemDataRole.CheckStateRole) is not None for c in cells)
+        assert view.headers[-2:] == ["DATE ADDED", "STATUS"] and cells[4].text() and cells[5].text() == "Active"
+        assert not hasattr(view, "save_button")
+
+    def test_whitelist_needs_tick_and_save(self, panel: DetectionPanel) -> None:
+        view = panel.white_view
+        for value in ("site-a.com", "site-b.com", "site-c.com"):
+            assert "Tick it" in self.add(view, value)
+        assert [self.status(view, n) for n in "abc"] == [(False, "Not whitelisted")] * 3
+        self.tick(view, "a", True)
+        self.tick(view, "c", True)
+        assert self.status(view, "a") == (True, "Not saved yet") and not load_lists().active
+        view.save_button.click()
+        assert {e.value for e in load_lists().active} == {"site-a.com", "site-c.com"}
+        again = DetectionPanel().white_view                                      # a new start of the program
+        again.fill()
+        assert [self.status(again, n) for n in "abc"] == [(True, "Whitelisted"), (False, "Not whitelisted"),
+                                                          (True, "Whitelisted")]
+        self.tick(view, "a", False)
+        view.save_button.click()
+        assert [e.value for e in load_lists().active] == ["site-c.com"] and len(load_lists().entries) == 3
+
+    def status(self, view: WhitelistView, name: str) -> tuple[bool, str]:
+        row = next(r for r, e in enumerate(view.rows) if e.value == f"site-{name}.com")
+        return view.table.item(row, 0).checkState() == Qt.CheckState.Checked, view.table.item(row, 5).text()
+
+    def tick(self, view: WhitelistView, name: str, on: bool) -> None:
+        row = next(r for r, e in enumerate(view.rows) if e.value == f"site-{name}.com")
+        view.table.item(row, 0).setCheckState(Qt.CheckState.Checked if on else Qt.CheckState.Unchecked)
+
+    def test_select_shown_respects_search_and_filter(self, panel: DetectionPanel) -> None:
+        view = panel.white_view
+        for value in ("site-a.com", "site-b.com", "other-c.com"):
+            self.add(view, value)
+        view.search.setText("site-")
+        view.tick_shown(True)
+        view.search.setText("")                                                  # ticks stay while searching
+        assert len(view.pending) == 2 and view.save()
+        view.show_filter.select("on")
+        assert view.table.rowCount() == 2
+        view.tick_shown(False)
+        assert view.save() and not load_lists().active
+
+    def test_indicators_of_the_scan_are_offered_not_stored(self, panel: DetectionPanel, answer) -> None:
+        asked, reply = answer
+        self.add(panel.black_view, "evil-site.com")
+        panel.scan_indicators = lambda: [("domain", "site-a.com", False), ("domain", "site-b.com", True),
+                                         ("domain", "evil-site.com", False), ("url", "http://site-a.com/x", False)]
+        view = panel.white_view
+        view.fill()
+        assert [e.value for e in view.rows] == ["site-a.com", "site-b.com", "site-a.com/x"]
+        assert not load_lists().of(WHITELIST)
+        self.tick(view, "a", True)
+        assert view.save() and [e.value for e in load_lists().active if e.classification == WHITELIST] == ["site-a.com"]
+        self.tick(view, "b", True)
+        reply["button"] = QMessageBox.StandardButton.No
+        assert not view.save() and "malicious" in asked[-1] and len(load_lists().of(WHITELIST)) == 1
+
+    def test_conflict_asks_and_never_trusts_by_itself(self, panel: DetectionPanel, answer) -> None:
         asked, reply = answer
         self.add(panel.black_view, "evil-site.com")
         reply["button"] = QMessageBox.StandardButton.No
@@ -237,30 +303,24 @@ class TestLists:
         assert "on the blacklist" in asked[-1] and load_lists().of(WHITELIST) == []
         reply["button"] = QMessageBox.StandardButton.Yes
         self.add(panel.white_view, "evil-site.com")
-        assert load_lists().of(BLACKLIST) == [] and len(load_lists().of(WHITELIST)) == 1
+        assert load_lists().of(BLACKLIST) == [] and not load_lists().active
 
-    def test_broad_whitelist_entry_asks(self, panel: DetectionPanel, answer) -> None:
+    def test_broad_whitelist_entry_asks_when_it_is_saved(self, panel: DetectionPanel, answer) -> None:
         asked, reply = answer
         reply["button"] = QMessageBox.StandardButton.No
-        self.add(panel.white_view, "google.com")
-        assert "many different people" in asked[0] and load_lists().entries == ()
+        assert "many different people" in self.add(panel.white_view, "google.com") and not asked
+        panel.white_view.tick_shown(True)
+        assert not panel.white_view.save() and "many different people" in asked[0] and not load_lists().active
 
-    def test_entry_can_be_edited_moved_and_made_neutral(self, panel: DetectionPanel, answer, qtbot) -> None:
+    def test_entry_can_be_edited(self, panel: DetectionPanel, qtbot) -> None:
         self.add(panel.black_view, "evil-site.com")
-        panel.black_view.table.selectRow(0)
-        panel.black_view.move_selected()
-        assert load_lists().entries[0].classification == WHITELIST
         dialog = EntryDialog(panel, load_lists().entries[0])
         qtbot.addWidget(dialog)
         dialog.value.setText("evil-place.com")
-        dialog.note_field.setText("checked")
+        dialog.note_field.setText("seen twice")
         dialog.save()
-        assert (load_lists().entries[0].value, load_lists().entries[0].note) == ("evil-place.com", "checked")
-        dialog = EntryDialog(panel, load_lists().entries[0])
-        qtbot.addWidget(dialog)
-        dialog.classification.select(NEUTRAL)
-        dialog.save()
-        assert load_lists().entries == ()
+        entry = load_lists().entries[0]
+        assert (entry.value, entry.note, entry.classification) == ("evil-place.com", "seen twice", BLACKLIST)
 
 
 class TestDashboard:
@@ -282,32 +342,35 @@ class TestDashboard:
         table = window.ioc_table
         return next(table.item(r, 6).text() for r in range(table.rowCount()) if table.item(r, 0).text() == value)
 
-    def test_classify_a_finding_and_see_it_at_once(self, window) -> None:
+    def test_lists_change_the_open_scan(self, window) -> None:
+        panel = window.config_page.detection_panel
         before = max(window._load_mail_scores.values())
-        assert self.column(window, "paypa1.com") == "Neutral"
-        assert window.classify_indicator("domain", "paypa1.com", BLACKLIST)
-        assert self.column(window, "paypa1.com") == "Blacklist"
+        assert self.column(window, "paypa1.com") == "Unclassified" and load_lists().entries == ()
+        window.open_list(BLACKLIST, "domain", "paypa1.com")
+        view = panel.black_view
+        assert panel.tabs.currentWidget() is view and view.value.text() == "paypa1.com"
+        assert load_lists().entries == ()                                        # only the button stores it
+        view.add_button.click()
+        assert self.column(window, "paypa1.com") == "Blacklisted"
         assert max(window._load_mail_scores.values()) > before
-        window.classify_indicator("domain", "paypa1.com", WHITELIST)
+        remove_entry(load_lists().entries[0])
+        window.open_list(WHITELIST, "domain", "paypa1.com")
+        view = panel.white_view
+        assert {e.value for e in view.rows} == {"paypa1.com", "paypa1.com/x"} and load_lists().entries == ()
+        view.tick(next(e for e in view.rows if e.kind == "domain"), True)
+        assert view.save() and self.column(window, "paypa1.com") == "Whitelisted"
         assert max(window._load_mail_scores.values()) < before
-        window.classify_indicator("domain", "paypa1.com", NEUTRAL)
-        assert load_lists().entries == () and max(window._load_mail_scores.values()) == before
+        view.tick(next(e for e in view.rows if e.kind == "domain"), False)
+        assert view.save() and self.column(window, "paypa1.com") == "Unclassified"
+        assert max(window._load_mail_scores.values()) == before
 
-    def test_menu_has_the_three_classes(self, window) -> None:
+    def test_menu_leads_to_two_separate_screens(self, window) -> None:
         from PyQt6.QtWidgets import QMenu
 
         menu = QMenu()
-        sub = window.classification_menu(menu, "domain", "paypa1.com")
-        assert [a.text() for a in sub.actions()] == ["Whitelist", "Blacklist", "Neutral"]
-        assert sub.actions()[2].isChecked()
-
-    def test_whitelisting_a_reported_indicator_asks(self, window, answer) -> None:
-        asked, reply = answer
-        ioc = next(i for i in window.session.iocs.values() if i["value"] == "paypa1.com")
-        window.session.enrichments[ioc["id"]] = [{"provider": "otx", "verdict": "malicious", "score": 9, "raw": {}}]
-        reply["button"] = QMessageBox.StandardButton.No
-        assert not window.classify_indicator("domain", "paypa1.com", WHITELIST)
-        assert "malicious" in asked[0] and load_lists().entries == ()
+        window.add_list_actions(menu, "domain", "paypa1.com")
+        texts = [a.text() for a in menu.actions() if not a.isSeparator()]
+        assert "Unclassified" in texts[0] and "Whitelist" in texts[1] and "Blacklist" in texts[2]
 
     def test_switching_a_rule_off_changes_the_open_scan(self, window) -> None:
         panel = window.config_page.detection_panel
